@@ -224,7 +224,7 @@ NEWS_SOURCES: list[dict[str, Any]] = [
     {
         "name": "財經部會",
         "layer": "政府政策",
-        "url": "https://news.google.com/rss/search?q=(site:fsc.gov.tw+OR+site:ndc.gov.tw+OR+site:mof.gov.tw)+when:2d&hl=zh-TW&gl=TW&ceid=TW:zh-Hant",
+        "url": "https://news.google.com/rss/search?q=(site:fsc.gov.tw+OR+site:ndc.gov.tw+OR+site:mof.gov.tw)+when:12h&hl=zh-TW&gl=TW&ceid=TW:zh-Hant",
         "hint_category": "macro",
         "require_gov_filter": True,
         "max_entries": 10,
@@ -233,7 +233,7 @@ NEWS_SOURCES: list[dict[str, Any]] = [
     {
         "name": "財訊",
         "layer": "台灣財經媒體",
-        "url": "https://news.google.com/rss/search?q=site:wealth.com.tw+when:2d&hl=zh-TW&gl=TW&ceid=TW:zh-Hant",
+        "url": "https://news.google.com/rss/search?q=site:wealth.com.tw+when:8h&hl=zh-TW&gl=TW&ceid=TW:zh-Hant",
         "hint_category": "industry",
         "require_gov_filter": False,
         "max_entries": 10,
@@ -257,7 +257,7 @@ NEWS_SOURCES: list[dict[str, Any]] = [
     {
         "name": "台股精選媒體",
         "layer": "台灣財經媒體",
-        "url": "https://news.google.com/rss/search?q=(site:money.udn.com+OR+site:ctee.com.tw+OR+site:technews.tw)+(台股+OR+台積電+OR+AI+OR+半導體+OR+外資)+when:1d&hl=zh-TW&gl=TW&ceid=TW:zh-Hant",
+        "url": "https://news.google.com/rss/search?q=(site:money.udn.com+OR+site:ctee.com.tw+OR+site:technews.tw)+(台股+OR+台積電+OR+AI+OR+半導體+OR+外資)+when:6h&hl=zh-TW&gl=TW&ceid=TW:zh-Hant",
         "hint_category": "tw_stock",
         "require_gov_filter": False,
         "max_entries": 12,
@@ -282,7 +282,7 @@ NEWS_SOURCES: list[dict[str, Any]] = [
     {
         "name": "國際半導體總經",
         "layer": "國際連動",
-        "url": "https://news.google.com/rss/search?q=(TSMC+OR+NVIDIA+OR+Micron+OR+ASML+OR+%22Federal+Reserve%22)+when:1d&hl=en-US&gl=US&ceid=US:en",
+        "url": "https://news.google.com/rss/search?q=(TSMC+OR+NVIDIA+OR+Micron+OR+ASML+OR+%22Federal+Reserve%22)+when:6h&hl=en-US&gl=US&ceid=US:en",
         "hint_category": "us_market",
         "require_gov_filter": False,
         "max_entries": 10,

@@ -57,11 +57,12 @@ from config import (
 
 logger = configure_logging("fetch_news")
 
-# 硬性 TPM 煞車參數
+# 硬性 TPM 煞車與防舊聞／去重參數
 MAX_ITEMS_PER_RUN = 15
 MAX_SUMMARY_CHARS = 120
-EXISTING_TITLES_HOURS = 3
-EXISTING_TITLES_LIMIT = 20
+MAX_NEWS_AGE_HOURS = 8
+EXISTING_TITLES_HOURS = 12
+EXISTING_TITLES_LIMIT = 40
 TWSE_PUNISH_URL = "https://www.twse.com.tw/rwd/zh/announcement/punish?response=json"
 
 # 第一段降噪：排除例行行政雜訊黑名單主旨
@@ -189,6 +190,46 @@ def matches_gov_keywords(text: str) -> bool:
     return any(kw.lower() in lowered for kw in GOV_INDUSTRY_KEYWORDS)
 
 
+def _is_within_freshness_window(published_iso: str, max_age_hours: int = MAX_NEWS_AGE_HOURS) -> bool:
+    """硬性新鮮度防呆：僅保留最近 max_age_hours 小時內的新聞，防止舊聞反覆被掃入"""
+    try:
+        dt = datetime.fromisoformat(published_iso)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=TW_TZ)
+        age = now_tw() - dt.astimezone(TW_TZ)
+        # 允許最多超前 2 小時（防來源時區微小誤差），超過 max_age_hours 一律視為舊聞略過
+        return timedelta(hours=-2) <= age <= timedelta(hours=max_age_hours)
+    except ValueError:
+        return False
+
+
+def _title_feature_tokens(title: str) -> set[str]:
+    """萃取標題特徵：中文 2-gram + 英文/數字關鍵詞（用於跨來源高精準相似度去重）"""
+    normalized = re.sub(r"【[^】]*】|\([^)]*\)", " ", title)
+    cjk_chars = re.findall(r"[\u4e00-\u9fff]", normalized)
+    tokens: set[str] = set()
+    for i in range(len(cjk_chars) - 1):
+        tokens.add(cjk_chars[i] + cjk_chars[i + 1])
+    for word in re.findall(r"[a-z0-9]{2,}", normalized.lower()):
+        if word not in ("tw", "us", "the", "and", "for", "with", "from"):
+            tokens.add(word)
+    return tokens
+
+
+def is_similar_title(title_a: str, title_b: str, threshold: float = 0.40) -> bool:
+    """判斷兩則標題是否為同一事件（以 Overlap Coefficient 與 Jaccard 綜合判定）"""
+    a = _title_feature_tokens(title_a)
+    b = _title_feature_tokens(title_b)
+    if len(a) < 2 or len(b) < 2:
+        return False
+    inter = len(a & b)
+    if inter < 3:
+        return False
+    overlap_coef = inter / min(len(a), len(b))
+    jaccard = inter / len(a | b)
+    return overlap_coef >= threshold or jaccard >= 0.30
+
+
 def parse_rss_published(entry: dict) -> str:
     parsed = entry.get("published_parsed") or entry.get("updated_parsed")
     if parsed:
@@ -247,6 +288,10 @@ def fetch_rss_layers() -> tuple[list[RawNewsItem], list[SourceStat]]:
                 if not title or not link:
                     continue
 
+                published_iso = parse_rss_published(entry)
+                if not _is_within_freshness_window(published_iso):
+                    continue
+
                 if require_gov_filter and not matches_gov_keywords(
                     f"{title} {summary}"
                 ):
@@ -263,7 +308,7 @@ def fetch_rss_layers() -> tuple[list[RawNewsItem], list[SourceStat]]:
                         summary=summary[:MAX_SUMMARY_CHARS],
                         source_name=name,
                         source_url=link,
-                        published_at=parse_rss_published(entry),
+                        published_at=published_iso,
                         hint_category=str(src["hint_category"]),
                         layer=layer,
                         forced_tags=forced_tags,
@@ -293,6 +338,8 @@ def fetch_mops_items() -> tuple[list[RawNewsItem], list[SourceStat]]:
     kept_by_market = {"TWSE": 0, "TPEx": 0}
 
     for ann in announcements:
+        if not _is_within_freshness_window(ann["published_at"], max_age_hours=16):
+            continue
         subject = ann["subject"]
         code = ann["code"]
 
@@ -409,18 +456,23 @@ def select_balanced_candidates(
     candidates: list[RawNewsItem],
     *,
     existing_hashes: set[str],
+    existing_titles: list[str] | None = None,
     limit: int = MAX_ITEMS_PER_RUN,
 ) -> list[RawNewsItem]:
     """
-    依 hash_id 去重後，按來源分桶並以「輪流取樣 (Round-Robin)」選出最多 limit 則，
+    依 hash_id + 標題相似度去重後，按來源分桶並以「輪流取樣 (Round-Robin)」選出最多 limit 則，
     確保政府政策、財訊、台灣主流財經媒體、官方重訊／處置股與國際半導體新聞都能均衡曝光。
     """
+    known_titles = list(existing_titles or [])
     unique_items: list[RawNewsItem] = []
     seen_hashes: set[str] = set()
     for item in candidates:
         if item.hash_id in existing_hashes or item.hash_id in seen_hashes:
             continue
+        if any(is_similar_title(item.title, kt) for kt in known_titles):
+            continue
         seen_hashes.add(item.hash_id)
+        known_titles.append(item.title)
         unique_items.append(item)
 
     # 依來源分桶，每桶內依發佈時間由新到舊排序
@@ -491,7 +543,7 @@ def build_batch_prompt(
 
     system_prompt = f"""你是「台股戰情 TW-Jin10」財經編輯，將政府政策、重訊、台股媒體與國際半導體新聞改寫為精簡金十快訊。
 {COMPLIANCE_SYSTEM_RULE}
-【跨來源去重】若候選新聞與 existing_titles 或同批次前面條目為同一事件且無實質新數據，標記 "skip": true。
+【跨來源去重 — 最高優先級】若候選新聞與 existing_titles 或同批次前面條目報導的是同一事件（如同一央行利率決議、同一公司出口管制、同一波房市管制、同一檔處置股），除非有重大新數據突破，否則一律設為 "skip": true！寧可多 skip，絕不重複洗版。
 【輸出規則】
 1. 僅依標題與摘要客觀重組 1~3 句快訊，嚴禁全文照抄。
 2. 政府政策新聞 category 設為 macro，tw_impact 點出受影響之台股產業族群（嚴禁個股買賣建議）。
@@ -668,7 +720,10 @@ def main() -> int:
         supabase, all_candidates
     )
     unprocessed = select_balanced_candidates(
-        all_candidates, existing_hashes=existing_hashes, limit=MAX_ITEMS_PER_RUN
+        all_candidates,
+        existing_hashes=existing_hashes,
+        existing_titles=recent_titles,
+        limit=MAX_ITEMS_PER_RUN,
     )
 
     if not unprocessed:
@@ -694,6 +749,7 @@ def main() -> int:
     today_str = now_tw().strftime("%Y-%m-%d")
     rows_to_insert: list[dict[str, Any]] = []
     used_slugs: set[str] = set()
+    accepted_titles: list[str] = list(recent_titles)
     skipped_dupes = 0
 
     for rw in rewritten_items:
@@ -702,6 +758,14 @@ def main() -> int:
         if rw.skip:
             skipped_dupes += 1
             continue
+
+        clean_title = enforce_compliance_text(rw.title.strip()) or ""
+        # 改寫後程式端二度攔截：統一轉為繁中後再與近 12 小時已發佈標題比對，徹底杜絕跨語言重複
+        if any(is_similar_title(clean_title, prev_t) for prev_t in accepted_titles):
+            skipped_dupes += 1
+            logger.info("程式端語意相似度去重略過重複快訊：%s", clean_title)
+            continue
+        accepted_titles.append(clean_title)
 
         raw = unprocessed[rw.index]
         importance = (
