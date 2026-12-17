@@ -68,6 +68,88 @@ TW_BLUE_CHIP_CODES: set[str] = {
     "6488",  # 環球晶（上櫃）
 }
 
+# 美股關鍵科技股財報追蹤清單（高度連動台股半導體、AI 伺服器、記憶體與蘋概族群）
+# 合規護欄：僅描述客觀供應鏈關聯與市場觀察焦點，嚴禁任何買賣建議
+US_TECH_WATCHLIST: dict[str, dict[str, Any]] = {
+    "TSM": {
+        "name": "台積電 ADR",
+        "importance": 3,
+        "tw_note": "台積電 (2330.TW) 先進製程、資本支出與 CoWoS 展望核心指標，直接牽動台股大盤、日月光投控 (3711.TW) 與本土半導體設備供應鏈。",
+    },
+    "NVDA": {
+        "name": "輝達",
+        "importance": 3,
+        "tw_note": "全球 AI 算力需求風向球，財報與資料中心指引高度連動台積電 (2330.TW)、鴻海 (2317.TW)、廣達 (2382.TW)、緯穎 (6669.TW) 與奇鋐 (3017.TW) 等 AI 供應鏈。",
+    },
+    "AAPL": {
+        "name": "蘋果",
+        "importance": 3,
+        "tw_note": "iPhone 與邊緣 AI 裝置出貨進度關鍵指標，高度連動鴻海 (2317.TW)、台積電 (2330.TW) 與大立光 (3008.TW) 等台灣蘋概供應鏈。",
+    },
+    "MU": {
+        "name": "美光",
+        "importance": 3,
+        "tw_note": "HBM 高頻寬記憶體與 DRAM/NAND 報價週期風向球，財測指引直接影響南亞科 (2408.TW)、群聯 (8299.TW) 與記憶體模組族群氣氛。",
+    },
+    "AMD": {
+        "name": "超微",
+        "importance": 3,
+        "tw_note": "AI 加速器與伺服器 CPU 市佔消長焦點，連動台積電 (2330.TW) 先進製程產能利用率、日月光投控 (3711.TW) 封測與伺服器代工鏈。",
+    },
+    "AVGO": {
+        "name": "博通",
+        "importance": 3,
+        "tw_note": "雲端客製化晶片 (ASIC) 與高速網通交換器指標，連動台積電 (2330.TW) 代工與智邦 (2345.TW) 等網通硬體供應鏈。",
+    },
+    "MSFT": {
+        "name": "微軟",
+        "importance": 3,
+        "tw_note": "北美雲端服務商 (CSP) AI 資本支出關鍵觀察點，牽動廣達 (2382.TW)、緯穎 (6669.TW) 與台達電 (2308.TW) 伺服器與電力供應鏈。",
+    },
+    "META": {
+        "name": "Meta",
+        "importance": 3,
+        "tw_note": "AI 資料中心與自研晶片資本支出指引，高度連動緯穎 (6669.TW)、廣達 (2382.TW) 與伺服器網通族群。",
+    },
+    "GOOGL": {
+        "name": "Google",
+        "importance": 3,
+        "tw_note": "雲端運算與 TPU 基礎設施資本支出動向，連動台積電 (2330.TW)、廣達 (2382.TW) 與台達電 (2308.TW) 等資料中心供應鏈。",
+    },
+    "AMZN": {
+        "name": "亞馬遜",
+        "importance": 3,
+        "tw_note": "AWS 雲端成長與自研 AI 晶片拉貨節奏，連動緯穎 (6669.TW)、世芯-KY (3661.TW) 與台灣網通伺服器廠。",
+    },
+    "INTC": {
+        "name": "英特爾",
+        "importance": 2,
+        "tw_note": "PC 終端復甦與晶圓代工委外策略焦點，市場關注華碩 (2357.TW)、技嘉 (2376.TW) 及台積電 (2330.TW) 委外訂單變化。",
+    },
+    "ASML": {
+        "name": "艾司摩爾",
+        "importance": 3,
+        "tw_note": "EUV 曝光機接單與出貨能見度，為全球半導體資本支出與台積電 (2330.TW) 先進製程擴產之重要先行指標。",
+    },
+    "QCOM": {
+        "name": "高通",
+        "importance": 2,
+        "tw_note": "智慧型手機與邊緣 AI 晶片需求風向球，連動聯發科 (2454.TW) 市場競爭動態與台積電 (2330.TW) 行動晶片代工。",
+    },
+    "MRVL": {
+        "name": "邁威爾",
+        "importance": 2,
+        "tw_note": "資料中心光通訊與客製化 AI 晶片展望指標，連動台積電 (2330.TW)、智邦 (2345.TW) 與台灣光收發模組族群。",
+    },
+    "SMCI": {
+        "name": "美超微",
+        "importance": 2,
+        "tw_note": "AI 伺服器整機櫃與液冷方案出貨進度參考，牽動台灣伺服器組裝、機殼與液冷散熱供應鏈市場關注度。",
+    },
+}
+
+US_TECH_CORE_FALLBACK: tuple[str, ...] = ("TSM", "NVDA", "AAPL", "MU", "AMD", "AVGO")
+
 DEFAULT_HEADERS = {
     "User-Agent": (
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "

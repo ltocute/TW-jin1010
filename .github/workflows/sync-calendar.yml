@@ -1,12 +1,22 @@
-name: Sync Economic Calendar (台美財經日曆)
+name: Sync Economic Calendar (台美日財經日曆・央行・科技股財報)
 
 on:
   schedule:
-    # 美國重大總經數據公佈尖峰（台灣時間 20:00~03:45，週一晚至週六凌晨，每 15 分鐘）
+    # 美國重大總經數據公佈尖峰（台灣時間 20:00~03:45，週一晚至週六凌晨，每 15 分鐘，僅跑 macro 快速更新公佈值）
     - cron: "*/15 12-19 * * 1-5"
-    # 其餘時段（每日每 2 小時更新一次，避免 ForexFactory JSON 觸發 429 限流）
+    # 其餘時段（每日每 2 小時完整同步總經、央行、台股法說與美股關鍵科技股財報）
     - cron: "0 */2 * * *"
   workflow_dispatch:
+    inputs:
+      scope:
+        description: "選擇同步範圍（all=全部 / macro=總經與央行法說 / earnings=美股科技股財報）"
+        required: true
+        default: "all"
+        type: choice
+        options:
+          - all
+          - macro
+          - earnings
 
 permissions:
   contents: read
@@ -17,7 +27,7 @@ concurrency:
 
 jobs:
   sync-calendar:
-    name: Fetch ForexFactory Calendar & Enrich with Gemini
+    name: Sync Macro, Central Banks, TW Conferences & US Tech Earnings
     runs-on: ubuntu-latest
     timeout-minutes: 10
 
@@ -40,4 +50,14 @@ jobs:
           NEXT_PUBLIC_SUPABASE_URL: ${{ secrets.NEXT_PUBLIC_SUPABASE_URL }}
           SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-        run: python scripts/fetch_calendar.py
+          FINNHUB_API_KEY: ${{ secrets.FINNHUB_API_KEY }}
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            SCOPE="${{ inputs.scope }}"
+          elif [ "${{ github.event.schedule }}" = "*/15 12-19 * * 1-5" ]; then
+            SCOPE="macro"
+          else
+            SCOPE="all"
+          fi
+          echo "執行財經日曆同步範圍: $SCOPE"
+          python scripts/fetch_calendar.py --scope "$SCOPE"

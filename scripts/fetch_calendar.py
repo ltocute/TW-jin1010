@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
 """
-台股版金十數據 (TW-Jin10) — 台美財經日曆同步腳本（美國總經 + 台股法說會雙軌抓取）
-1. 美國總經日曆：抓取 ForexFactory 免費週曆 JSON，篩選 USD High/Medium，僅對新事件或新公佈值呼叫 Gemini
-2. 台股法說會雙軌抓取：
-   - 軌道 A（主力）：從上市 (TWSE t187ap04_L) + 上櫃 (TPEx mopsfin_t187ap04_O) 篩選法說會／業績發表會公告，
-     批次交由 Gemini 萃取確切召開日期、時間與一句話觀察重點 (tw_note)
-   - 軌道 B（備援增強）：向 https://mopsov.twse.com.tw/mops/web/ajax_t100sb02_1 查詢當月法說會（timeout=12s），
-     若遇海外 IP 限流或格式變更僅記錄 warning，無縫依賴軌道 A
-3. 統一寫入 Supabase economic_events（台股法說會 event_key = tw_conf_{code}_{YYYYMMDD} 避免雙軌重複）
-4. 支援 --dry-run 參數進行本機抓取與解析測試（不呼叫 Gemini、不寫入 Supabase）
+台股版金十數據 (TW-Jin10) — 台美日財經日曆與關鍵財報同步腳本
+支援參數：
+  --scope all|macro|earnings（預設 all）
+  --dry-run（本機抓取與解析驗證，不呼叫 Gemini、不寫入 Supabase）
+
+涵蓋模組：
+1. [macro] ForexFactory 週曆：USD High/Medium + JPY High (BOJ 利率決議，event_key 統一為 boj_rate_{YYYYMMDD})
+2. [macro] 央行官方日程種子 (scripts/data/central_banks.json) + 台灣央行 (CBC) 官網新聞稿與新年度預定日期偵測
+3. [macro] 台股上市櫃法說會雙軌抓取（軌道 A：TWSE/TPEx OpenAPI + 軌道 B：MOPSOV 備援）
+4. [earnings] 美股關鍵科技股財報（Nasdaq 公開 API 主力 + yfinance.get_calendar() 核心 6 檔備援 + 選配 Finnhub EPS 實際值）
 """
 
 from __future__ import annotations
@@ -17,11 +18,14 @@ import argparse
 import hashlib
 import html
 import json
+import os
 import re
 import sys
-from datetime import datetime
+import time
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Literal
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import requests
 
@@ -32,6 +36,8 @@ from config import (
     GEMINI_MODEL,
     TW_BLUE_CHIP_CODES,
     TW_TZ,
+    US_TECH_CORE_FALLBACK,
+    US_TECH_WATCHLIST,
     configure_logging,
     enforce_compliance_text,
     fetch_tw_mops_announcements,
@@ -46,8 +52,14 @@ logger = configure_logging("fetch_calendar")
 
 FOREX_FACTORY_URL = "https://nfs.faireconomy.media/ff_calendar_thisweek.json"
 MOPSOV_CONF_URL = "https://mopsov.twse.com.tw/mops/web/ajax_t100sb02_1"
+CBC_NEWS_URL = "https://www.cbc.gov.tw/tw/lp-357-1.html"
+NASDAQ_EARNINGS_URL = "https://api.nasdaq.com/api/calendar/earnings"
+FINNHUB_EARNINGS_URL = "https://finnhub.io/api/v1/calendar/earnings"
+CENTRAL_BANKS_JSON_PATH = Path(__file__).resolve().parent / "data" / "central_banks.json"
+
 IMPACT_TO_STARS = {"High": 3, "Medium": 2}
 TW_CONF_KEYWORDS = ("法人說明會", "法說會", "業績發表會")
+BOJ_TITLE_KEYWORDS = ("boj", "policy rate", "monetary policy")
 
 
 def _build_calendar_schemas():
@@ -56,7 +68,7 @@ def _build_calendar_schemas():
     class EnrichedCalendarEvent(BaseModel):
         event_key: str = Field(description="對應輸入的 event_key，不可更改")
         title: str = Field(
-            description="台灣慣用繁體中文財經事件名稱，例如「美國 11 月核心 CPI 年增率」"
+            description="台灣慣用繁體中文財經事件名稱，例如「美國 11 月核心 CPI 年增率」或「日本央行 (BOJ) 利率決議」"
         )
         tw_note: str = Field(
             description="1~2句簡短客觀說明此數據對台股資金、新台幣匯率或電子權值股的意義（嚴禁帶單）"
@@ -93,6 +105,29 @@ def _build_calendar_schemas():
     return BatchCalendarResponse, BatchTwConferenceResponse
 
 
+def _eastern_to_taipei_iso(us_date_ymd: str, hour: int, minute: int) -> str:
+    """
+    將美東日期與時間（America/New_York）精準轉換為台灣時間（Asia/Taipei, +08:00）。
+    若本機環境未安裝 tzdata，則自動改用美東日光節約時間規則（3月第2個週日～11月第1個週日）換算，絕不中斷。
+    """
+    y, m, d = (int(p) for p in us_date_ymd.split("-"))
+    try:
+        ny_tz = ZoneInfo("America/New_York")
+        tp_tz = ZoneInfo("Asia/Taipei")
+        dt_ny = datetime(y, m, d, hour, minute, 0, tzinfo=ny_tz)
+        return dt_ny.astimezone(tp_tz).isoformat(timespec="seconds")
+    except ZoneInfoNotFoundError:
+        # 美國夏令時間（EDT, UTC-4）：3月第二個週日 ~ 11月第一個週日；其餘為 EST (UTC-5)
+        mar_first_wd = date(y, 3, 1).weekday()  # 0=Mon..6=Sun
+        dst_start = date(y, 3, 1 + ((6 - mar_first_wd) % 7) + 7)
+        nov_first_wd = date(y, 11, 1).weekday()
+        dst_end = date(y, 11, 1 + ((6 - nov_first_wd) % 7))
+        cur = date(y, m, d)
+        offset_hours = -4 if dst_start <= cur < dst_end else -5
+        dt_ny = datetime(y, m, d, hour, minute, 0, tzinfo=timezone(timedelta(hours=offset_hours)))
+        return dt_ny.astimezone(TW_TZ).isoformat(timespec="seconds")
+
+
 def make_us_event_key(date_ymd: str, raw_title: str) -> str:
     digest = hashlib.sha256(
         f"{date_ymd}|{raw_title.strip().lower()}".encode("utf-8")
@@ -102,6 +137,10 @@ def make_us_event_key(date_ymd: str, raw_title: str) -> str:
 
 def make_tw_conf_event_key(code: str, yyyymmdd: str) -> str:
     return f"tw_conf_{code.strip()}_{yyyymmdd}"
+
+
+def make_us_earnings_event_key(symbol: str, us_date_ymd: str) -> str:
+    return f"us_earn_{symbol.upper()}_{us_date_ymd.replace('-', '')}"
 
 
 def parse_ff_datetime(raw_date: str) -> tuple[str, str]:
@@ -115,18 +154,16 @@ def clean_val(val: Any) -> str | None:
     if val is None:
         return None
     s = str(val).strip()
-    return s if s else None
+    if not s or s.lower() in ("n/a", "none", "null", "--"):
+        return None
+    return s
 
 
 def extract_date_time_fallback(text: str, fallback_iso: str) -> tuple[str, str]:
-    """
-    從法說會公告內文以正則萃取召開日期與時間（供 --dry-run 或 Gemini 遺漏時備援）：
-    回傳 (YYYY-MM-DD, HH:MM)
-    """
+    """從法說會公告內文以正則萃取召開日期與時間（供 --dry-run 或 Gemini 遺漏時備援）"""
     conf_date: str | None = None
     conf_time = "14:30"
 
-    # 民國年格式：115年12月20日 或 115/12/20
     m_roc = re.search(r"(1\d{2})\s*[年/\-.]\s*(\d{1,2})\s*[月/\-.]\s*(\d{1,2})", text)
     if m_roc:
         y = int(m_roc.group(1)) + 1911
@@ -135,7 +172,6 @@ def extract_date_time_fallback(text: str, fallback_iso: str) -> tuple[str, str]:
         if 1 <= mo <= 12 and 1 <= d <= 31:
             conf_date = f"{y:04d}-{mo:02d}-{d:02d}"
 
-    # 西元年格式：2026年12月20日 或 2026/12/20
     if not conf_date:
         m_ad = re.search(r"(20\d{2})\s*[年/\-.]\s*(\d{1,2})\s*[月/\-.]\s*(\d{1,2})", text)
         if m_ad:
@@ -143,7 +179,6 @@ def extract_date_time_fallback(text: str, fallback_iso: str) -> tuple[str, str]:
             if 1 <= mo <= 12 and 1 <= d <= 31:
                 conf_date = f"{y:04d}-{mo:02d}-{d:02d}"
 
-    # 萃取時間：14:30 或 14時30分
     m_time = re.search(r"(\d{1,2})\s*[:：時]\s*(\d{2})", text)
     if m_time:
         hh, mm = int(m_time.group(1)), int(m_time.group(2))
@@ -157,13 +192,13 @@ def extract_date_time_fallback(text: str, fallback_iso: str) -> tuple[str, str]:
 
 
 # ============================================================================
-# 1. 美國 ForexFactory 總經日曆
+# 1. ForexFactory 週曆：USD High/Medium + JPY High (BOJ 利率決議)
 # ============================================================================
-def fetch_us_calendar_raw() -> list[dict[str, Any]]:
-    logger.info("開始抓取 ForexFactory 本週財經日曆 JSON...")
+def fetch_ff_calendar_raw() -> list[dict[str, Any]]:
+    logger.info("開始抓取 ForexFactory 本週財經日曆 JSON（USD + JPY BOJ）...")
     resp = safe_http_get(FOREX_FACTORY_URL, logger=logger)
     if resp is None:
-        logger.warning("ForexFactory 日曆來源暫時無法存取，略過美國總經更新。")
+        logger.warning("ForexFactory 日曆來源暫時無法存取，略過。")
         return []
 
     try:
@@ -178,17 +213,23 @@ def fetch_us_calendar_raw() -> list[dict[str, Any]]:
 
     filtered: list[dict[str, Any]] = []
     seen_keys: set[str] = set()
+    boj_count = 0
 
     for ev in raw_events:
-        if str(ev.get("country", "")).upper() != "USD":
-            continue
+        raw_country = str(ev.get("country", "")).upper().strip()
         impact = str(ev.get("impact", "")).strip()
-        if impact not in IMPACT_TO_STARS:
-            continue
-
         raw_title = str(ev.get("title", "")).strip()
         raw_date = str(ev.get("date", "")).strip()
         if not raw_title or not raw_date:
+            continue
+
+        is_usd = raw_country == "USD" and impact in IMPACT_TO_STARS
+        is_boj = (
+            raw_country == "JPY"
+            and impact == "High"
+            and any(kw in raw_title.lower() for kw in BOJ_TITLE_KEYWORDS)
+        )
+        if not (is_usd or is_boj):
             continue
 
         try:
@@ -196,7 +237,17 @@ def fetch_us_calendar_raw() -> list[dict[str, Any]]:
         except Exception:
             continue
 
-        event_key = make_us_event_key(date_ymd, raw_title)
+        if is_boj:
+            # 關鍵防呆：BOJ 利率決議統一轉為 boj_rate_{YYYYMMDD}，與 central_banks.json 自動合併
+            event_key = f"boj_rate_{date_ymd.replace('-', '')}"
+            country_code = "JP"
+            importance = 3
+            boj_count += 1
+        else:
+            event_key = make_us_event_key(date_ymd, raw_title)
+            country_code = "US"
+            importance = IMPACT_TO_STARS[impact]
+
         if event_key in seen_keys:
             continue
         seen_keys.add(event_key)
@@ -205,39 +256,42 @@ def fetch_us_calendar_raw() -> list[dict[str, Any]]:
             {
                 "event_key": event_key,
                 "event_time": event_time_tw,
-                "country": "US",
+                "country": country_code,
                 "raw_title": raw_title,
-                "importance": IMPACT_TO_STARS[impact],
+                "importance": importance,
                 "previous_val": clean_val(ev.get("previous")),
                 "forecast_val": clean_val(ev.get("forecast")),
                 "actual_val": clean_val(ev.get("actual")),
             }
         )
 
-    logger.info("ForexFactory 篩選出 %d 筆美國 High/Medium 重點日曆事件。", len(filtered))
+    logger.info(
+        "ForexFactory 篩選出 %d 筆重點事件（USD=%d、JPY BOJ=%d）。",
+        len(filtered),
+        len(filtered) - boj_count,
+        boj_count,
+    )
     return filtered
 
 
-def enrich_us_events_with_gemini(
-    items: list[dict[str, Any]],
-) -> dict[str, Any]:
+def enrich_ff_events_with_gemini(items: list[dict[str, Any]]) -> dict[str, Any]:
     from google.genai import types
 
     BatchCalendarResponse, _ = _build_calendar_schemas()
     client = get_gemini_client()
-    system_prompt = f"""你是台灣專業總經與美台股市分析編輯，負責將美國財經日曆事件翻譯為台灣投資人慣用的繁體中文財經術語，並提供客觀的台股連動解讀。
+    system_prompt = f"""你是台灣專業總經與美台日股市分析編輯，負責將美國與日本央行財經日曆事件翻譯為台灣投資人慣用的繁體中文財經術語，並提供客觀的台股連動解讀。
 
 {COMPLIANCE_SYSTEM_RULE}
 
 【翻譯與判定規則】
 - 每個輸入事件都必須輸出對應相同 `event_key` 的結果。
-- `title`：翻譯為台灣財經新聞常用名稱（例如 CPI、核心 PCE、非農就業、初領失業救濟金人數、ISM 製造業 PMI、FOMC 利率決議）。
+- `title`：翻譯為台灣財經新聞常用名稱（例如 CPI、核心 PCE、非農就業、初領失業救濟金人數、ISM 製造業 PMI、FOMC 利率決議、日本央行 (BOJ) 利率決議）。
 - `impact_label` 判定：
   - 若 `actual_val` 為 `null`（尚未公佈），`impact_label` **必須**為 `pending`。
-  - 若 `actual_val` 已有數值：依據數據與 `forecast_val` 差異，客觀評估對美債殖利率、費城半導體與台股風險偏好的歷史連動方向（`bullish_tw` 利多台股、`bearish_tw` 利空台股、`neutral` 符合預期或影響中性）。
+  - 若 `actual_val` 已有數值：依據數據與 `forecast_val` 差異，客觀評估對美債殖利率、日圓匯率、費城半導體與台股風險偏好的歷史連動方向（`bullish_tw` 利多台股、`bearish_tw` 利空台股、`neutral` 符合預期或影響中性）。
 """
     user_prompt = (
-        f"請批次處理以下 {len(items)} 筆美國財經日曆事件：\n"
+        f"請批次處理以下 {len(items)} 筆財經日曆事件：\n"
         + json.dumps(items, ensure_ascii=False)
     )
 
@@ -256,7 +310,7 @@ def enrich_us_events_with_gemini(
     return {ev.event_key: ev for ev in parsed.events}
 
 
-def build_us_event_rows(
+def build_ff_event_rows(
     supabase, filtered: list[dict[str, Any]]
 ) -> list[dict[str, Any]]:
     if not filtered:
@@ -287,13 +341,13 @@ def build_us_event_rows(
     enriched_map: dict[str, Any] = {}
     if need_gemini:
         logger.info(
-            "美國日曆共有 %d 筆新事件或剛公佈數值，批次送交 %s 翻譯與解讀...",
+            "ForexFactory 日曆共有 %d 筆新事件或剛公佈數值，批次送交 %s 翻譯與解讀...",
             len(need_gemini),
             GEMINI_MODEL,
         )
-        enriched_map = enrich_us_events_with_gemini(need_gemini)
+        enriched_map = enrich_ff_events_with_gemini(need_gemini)
     else:
-        logger.info("美國日曆無新事件或新公佈值，略過 Gemini 呼叫。")
+        logger.info("ForexFactory 日曆無新事件或新公佈值，略過 Gemini 呼叫。")
 
     rows: list[dict[str, Any]] = []
     for item in filtered:
@@ -322,7 +376,7 @@ def build_us_event_rows(
             {
                 "event_key": key,
                 "event_time": item["event_time"],
-                "country": "US",
+                "country": item["country"],
                 "title": title_zh,
                 "importance": item["importance"],
                 "previous_val": item["previous_val"],
@@ -336,17 +390,175 @@ def build_us_event_rows(
 
 
 # ============================================================================
-# 2. 台股法說會雙軌抓取（軌道 A：上市櫃 OpenAPI 重訊 + 軌道 B：MOPSOV 備援）
+# 2. 台灣央行 (CBC) 與日本央行 (BOJ) 靜態官方日程 + 台灣央行官網偵測
+# ============================================================================
+def detect_cbc_official_notices() -> dict[str, Any]:
+    """
+    偵測台灣央行官網最新新聞稿 (timeout=10s，可安全降級)：
+    1. 若偵測到當日「中央銀行理監事聯席會議決議新聞稿」，回傳標記供更新 cbc_rate_{YYYYMMDD}
+    2. 若偵測到新年度「預定日期」公告（如 116 年），印出顯眼 INFO log 提示維護者更新 central_banks.json
+    """
+    status: dict[str, Any] = {
+        "today_press_release": False,
+        "press_release_title": None,
+        "next_year_schedule_notice": None,
+    }
+    resp = safe_http_get(CBC_NEWS_URL, logger=logger, timeout=10)
+    if resp is None:
+        logger.warning("台灣央行官網暫時無法存取，繼續沿用 central_banks.json 靜態日程。")
+        return status
+
+    try:
+        html_text = resp.text
+        anchors = re.findall(r"<a[^>]*>(.*?)</a>", html_text, flags=re.S | re.I)
+        today_tw = now_tw()
+        today_roc_year = today_tw.year - 1911
+        next_roc_year = today_roc_year + 1
+
+        for raw_a in anchors:
+            text = re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", "", raw_a))).strip()
+            if not text:
+                continue
+
+            if "中央銀行理監事聯席會議決議新聞稿" in text or (
+                "理監事聯席會議決議" in text and "新聞稿" in text
+            ):
+                if not status["today_press_release"]:
+                    status["today_press_release"] = True
+                    status["press_release_title"] = text
+                    logger.info("偵測到台灣央行理監事會議決議新聞稿：%s", text)
+
+            if "預定日期" in text and (
+                str(next_roc_year) in text or str(today_tw.year + 1) in text
+            ):
+                if not status["next_year_schedule_notice"]:
+                    status["next_year_schedule_notice"] = text
+                    logger.info(
+                        "★★★ [維護提醒] 台灣央行官網已公告新年度會議預定日期，請更新 scripts/data/central_banks.json：%s ★★★",
+                        text,
+                    )
+    except Exception as exc:
+        logger.warning("解析台灣央行官網頁面異常（降級使用靜態日程）: %s", exc)
+
+    return status
+
+
+def load_central_bank_rows(
+    ff_rows_by_key: dict[str, dict[str, Any]],
+    cbc_notice: dict[str, Any],
+    window_days: int = 90,
+) -> list[dict[str, Any]]:
+    """
+    載入 scripts/data/central_banks.json 中「昨日至未來 90 天內」的 CBC / BOJ 會議，
+    並與 ForexFactory BOJ 事件依 event_key 自動合併（保留前值／預期／公佈值與展望報告標記）。
+    """
+    if not CENTRAL_BANKS_JSON_PATH.exists():
+        logger.warning("找不到 %s，略過央行靜態日程。", CENTRAL_BANKS_JSON_PATH)
+        return []
+
+    try:
+        seed = json.loads(CENTRAL_BANKS_JSON_PATH.read_text(encoding="utf-8"))
+    except Exception as exc:
+        logger.warning("讀取 central_banks.json 失敗: %s", exc)
+        return []
+
+    today = now_tw().date()
+    today_ymd = today.strftime("%Y-%m-%d")
+    min_date = today - timedelta(days=1)
+    max_date = today + timedelta(days=window_days)
+
+    rows: list[dict[str, Any]] = []
+
+    # 1. 台灣央行 (CBC)
+    for item in seed.get("cbc", []):
+        d_str = str(item.get("date", "")).strip()
+        try:
+            ev_date = date.fromisoformat(d_str)
+        except ValueError:
+            continue
+        if not (min_date <= ev_date <= max_date):
+            continue
+
+        event_key = f"cbc_rate_{d_str.replace('-', '')}"
+        time_tw = str(item.get("time_tw", "16:30")).strip()
+        tw_note = str(item.get("tw_note", "")).strip()
+        if d_str == today_ymd and cbc_notice.get("today_press_release"):
+            tw_note = f"【央行已發布決議新聞稿】{tw_note}"
+
+        rows.append(
+            {
+                "event_key": event_key,
+                "event_time": f"{d_str}T{time_tw}:00+08:00",
+                "country": "TW",
+                "title": str(item.get("title", "台灣央行 (CBC) 理監事聯席會議利率決議")),
+                "importance": 3,
+                "previous_val": None,
+                "forecast_val": None,
+                "actual_val": None,
+                "impact_label": "pending",
+                "tw_note": tw_note,
+            }
+        )
+
+    # 2. 日本央行 (BOJ) — 與 ForexFactory 動態數值合併
+    for item in seed.get("boj", []):
+        d_str = str(item.get("date", "")).strip()
+        try:
+            ev_date = date.fromisoformat(d_str)
+        except ValueError:
+            continue
+        if not (min_date <= ev_date <= max_date):
+            continue
+
+        event_key = f"boj_rate_{d_str.replace('-', '')}"
+        time_tw = str(item.get("time_tw", "11:00")).strip()
+        is_outlook = bool(item.get("outlook", False))
+        default_title = (
+            "日本央行 (BOJ) 利率決議（同步發布經濟展望報告）"
+            if is_outlook
+            else "日本央行 (BOJ) 利率決議"
+        )
+        title = str(item.get("title") or default_title)
+        tw_note = str(item.get("tw_note") or "")
+        if is_outlook and "展望報告" not in title:
+            title = f"{title}（同步發布經濟展望報告）"
+        if is_outlook and "展望報告" not in tw_note:
+            tw_note = f"同步發布經濟展望報告；{tw_note}"
+
+        ff_match = ff_rows_by_key.get(event_key)
+        rows.append(
+            {
+                "event_key": event_key,
+                "event_time": ff_match["event_time"] if ff_match else f"{d_str}T{time_tw}:00+08:00",
+                "country": "JP",
+                "title": title,
+                "importance": 3,
+                "previous_val": ff_match["previous_val"] if ff_match else None,
+                "forecast_val": ff_match["forecast_val"] if ff_match else None,
+                "actual_val": ff_match["actual_val"] if ff_match else None,
+                "impact_label": ff_match["impact_label"] if ff_match else "pending",
+                "tw_note": (
+                    f"{tw_note} {ff_match['tw_note']}".strip()
+                    if ff_match and ff_match.get("tw_note") and ff_match["tw_note"] not in tw_note
+                    else tw_note
+                ),
+            }
+        )
+
+    logger.info("央行日程種子載入完成（未來 %d 天內 CBC + BOJ 共 %d 場）。", window_days, len(rows))
+    return rows
+
+
+# ============================================================================
+# 3. 台股法說會雙軌抓取（軌道 A：上市櫃 OpenAPI 重訊 + 軌道 B：MOPSOV 備援）
 # ============================================================================
 def fetch_tw_conferences_track_a() -> list[dict[str, str]]:
-    """軌道 A（主力）：從上市 TWSE + 上櫃 TPEx OpenAPI 篩選法說會／業績發表會公告"""
     announcements, _ = fetch_tw_mops_announcements(logger)
     matched = [
         ann
         for ann in announcements
         if any(kw in ann["subject"] for kw in TW_CONF_KEYWORDS)
     ]
-    # 權值股優先排序，最多取 20 場避免過度消耗單次 Token
     matched.sort(
         key=lambda x: (1 if x["code"] in TW_BLUE_CHIP_CODES else 0, x["published_at"]),
         reverse=True,
@@ -358,7 +570,6 @@ def fetch_tw_conferences_track_a() -> list[dict[str, str]]:
 def extract_track_a_with_gemini(
     announcements: list[dict[str, str]],
 ) -> dict[int, Any]:
-    """批次呼叫 Gemini 從法說會公告內文萃取確切日期、時間與一句話觀察重點"""
     if not announcements:
         return {}
 
@@ -374,9 +585,9 @@ def extract_track_a_with_gemini(
 
 【萃取規則】
 - 每個輸入公告都必須回傳對應相同 `index` 的結果。
-- `conf_date`：請從內文找出法說會召開的**開始日期**，並換算為西元年 `YYYY-MM-DD`（注意：民國年 + 1911 = 西元年，例如民國 115 年為 2026 年；若內文無法辨識則使用今日 `{today_ymd}`）。
-- `conf_time`：24 小時制 `HH:MM`，例如 `14:00`、`15:30`；若內文未註明時間則固定回傳 `14:30`。
-- `tw_note`：一句話客觀說明本場法說會的觀察重點（例如公司營運概況、法說主辦機構或所屬產業展望焦點），嚴禁帶單。
+- `conf_date`：請從內文找出法說會召開的**開始日期**，並換算為西元年 `YYYY-MM-DD`（民國年 + 1911 = 西元年；若無法辨識則使用今日 `{today_ymd}`）。
+- `conf_time`：24 小時制 `HH:MM`，例如 `14:00`、`15:30`；若未註明時間則固定回傳 `14:30`。
+- `tw_note`：一句話客觀說明本場法說會的觀察重點，嚴禁帶單。
 """
 
     payload = [
@@ -391,14 +602,12 @@ def extract_track_a_with_gemini(
         for idx, ann in enumerate(announcements)
     ]
 
-    user_prompt = (
-        f"請批次萃取以下 {len(payload)} 筆台股法說會公告的召開日期、時間與觀察重點：\n"
-        + json.dumps(payload, ensure_ascii=False)
-    )
-
     response = client.models.generate_content(
         model=GEMINI_MODEL,
-        contents=user_prompt,
+        contents=(
+            f"請批次萃取以下 {len(payload)} 筆台股法說會公告的召開日期、時間與觀察重點：\n"
+            + json.dumps(payload, ensure_ascii=False)
+        ),
         config=types.GenerateContentConfig(
             system_instruction=system_prompt,
             response_mime_type="application/json",
@@ -412,22 +621,15 @@ def extract_track_a_with_gemini(
 
 
 def fetch_tw_conferences_track_b() -> list[dict[str, Any]]:
-    """
-    軌道 B（備援增強）：查詢 MOPSOV 當月法說會一覽表 (timeout=12s)
-    若因海外 IP 限流、連線逾時或 HTML 格式變動失敗，僅記錄 warning 並回傳空陣列，無縫依賴軌道 A。
-    """
     current = now_tw()
-    roc_year = str(current.year - 1911)
-    month_str = f"{current.month:02d}"
-
     form_data = {
         "encodeURIComponent": "1",
         "step": "1",
         "firstin": "1",
         "off": "1",
         "TYPEK": "sii",
-        "year": roc_year,
-        "month": month_str,
+        "year": str(current.year - 1911),
+        "month": f"{current.month:02d}",
     }
 
     try:
@@ -449,7 +651,6 @@ def fetch_tw_conferences_track_b() -> list[dict[str, Any]]:
         )
         return []
 
-    # 輕量解析 HTML 表格列，擷取 (公司代號, 公司名稱, 日期, 時間)
     results: list[dict[str, Any]] = []
     try:
         tr_blocks = re.findall(r"<tr[^>]*>(.*?)</tr>", html_text, flags=re.S | re.I)
@@ -460,19 +661,14 @@ def fetch_tw_conferences_track_b() -> list[dict[str, Any]]:
             cells = [
                 html.unescape(re.sub(r"<[^>]+>", "", td)).strip() for td in tds
             ]
-            code = cells[0]
-            name = cells[1]
-            raw_date = cells[2]
+            code, name, raw_date = cells[0], cells[1], cells[2]
             raw_time = cells[3] if len(cells) > 3 else "14:30"
-
             if not re.match(r"^\d{4,6}$", code):
                 continue
 
-            # 日期可能為範圍 "115/12/18 至 115/12/18"，取起始日期
             start_date_token = raw_date.split("至")[0].strip().split()[0]
             iso_time = parse_roc_datetime(start_date_token, raw_time or "14:30")
             yyyymmdd = iso_time[:10].replace("-", "")
-
             results.append(
                 {
                     "event_key": make_tw_conf_event_key(code, yyyymmdd),
@@ -504,8 +700,6 @@ def build_tw_conference_rows(
     dry_run: bool = False,
 ) -> list[dict[str, Any]]:
     merged: dict[str, dict[str, Any]] = {}
-
-    # 先放入軌道 B（備援），若軌道 A 有同場法說會則以軌道 A（含 Gemini 觀察重點）覆蓋
     for row in track_b_rows:
         merged[row["event_key"]] = row
 
@@ -522,8 +716,7 @@ def build_tw_conference_rows(
             logger.warning("Gemini 萃取法說會內文失敗，改用正則備援解析: %s", exc)
 
     for idx, ann in enumerate(track_a_raw):
-        code = ann["code"]
-        name = ann["name"]
+        code, name = ann["code"], ann["name"]
         ai_item = ai_extracted.get(idx)
 
         if ai_item and re.match(r"^\d{4}-\d{2}-\d{2}$", ai_item.conf_date.strip()):
@@ -561,9 +754,266 @@ def build_tw_conference_rows(
     return list(merged.values())
 
 
+# ============================================================================
+# 4. 美股關鍵科技股財報（Nasdaq API 主力 + yfinance 備援 + 選配 Finnhub）
+# ============================================================================
+def fetch_nasdaq_earnings() -> tuple[dict[str, dict[str, Any]], int]:
+    """
+    主力來源：掃描昨日至未來 14 天 Nasdaq 公開 JSON API（每次請求 sleep 0.4 秒），
+    僅保留 US_TECH_WATCHLIST 內的關鍵科技股財報。
+    回傳 (rows_by_event_key, succeeded_days_count)
+    """
+    today = now_tw().date()
+    nasdaq_headers = {
+        **DEFAULT_HEADERS,
+        "Accept": "application/json, text/plain, */*",
+        "Origin": "https://www.nasdaq.com",
+        "Referer": "https://www.nasdaq.com/",
+    }
+
+    rows_by_key: dict[str, dict[str, Any]] = {}
+    ok_days = 0
+    consecutive_failures = 0
+
+    for offset in range(-1, 15):
+        target_date = (today + timedelta(days=offset)).strftime("%Y-%m-%d")
+        if offset > -1:
+            time.sleep(0.4)
+
+        resp = safe_http_get(
+            NASDAQ_EARNINGS_URL,
+            logger=logger,
+            timeout=6,
+            params={"date": target_date},
+            headers=nasdaq_headers,
+        )
+        if resp is None:
+            consecutive_failures += 1
+            if ok_days == 0 and consecutive_failures >= 2:
+                logger.warning(
+                    "Nasdaq API 連續 %d 次連線逾時或遭阻擋，提前熔斷並切換至 yfinance 備援。",
+                    consecutive_failures,
+                )
+                break
+            continue
+
+        consecutive_failures = 0
+
+        try:
+            body = resp.json()
+            data_rows = (body.get("data") or {}).get("rows") or []
+            ok_days += 1
+        except Exception as exc:
+            logger.warning("解析 Nasdaq 財報 JSON 失敗 (%s): %s", target_date, exc)
+            continue
+
+        for item in data_rows:
+            sym = str(item.get("symbol", "")).upper().strip()
+            if sym not in US_TECH_WATCHLIST:
+                continue
+
+            meta = US_TECH_WATCHLIST[sym]
+            raw_time_slot = str(item.get("time", "")).lower().strip()
+            if raw_time_slot == "time-pre-market":
+                event_time_tw = _eastern_to_taipei_iso(target_date, 8, 0)
+                session_label = "盤前"
+            elif raw_time_slot == "time-after-hours":
+                event_time_tw = _eastern_to_taipei_iso(target_date, 16, 30)
+                session_label = "盤後"
+            else:
+                event_time_tw = _eastern_to_taipei_iso(target_date, 16, 30)
+                session_label = ""
+
+            event_key = make_us_earnings_event_key(sym, target_date)
+            title = (
+                f"{meta['name']} ({sym}) 季度財報（{session_label}）"
+                if session_label
+                else f"{meta['name']} ({sym}) 季度財報"
+            )
+
+            rows_by_key[event_key] = {
+                "event_key": event_key,
+                "event_time": event_time_tw,
+                "country": "US",
+                "title": title,
+                "importance": int(meta.get("importance", 3)),
+                "previous_val": clean_val(item.get("lastYearEPS")),
+                "forecast_val": clean_val(item.get("epsForecast")),
+                "actual_val": None,
+                "impact_label": "pending",
+                "tw_note": meta["tw_note"],
+            }
+
+    logger.info(
+        "美股財報【Nasdaq API】掃描完成（成功 %d/16 天），命中關鍵科技股 %d 場。",
+        ok_days,
+        len(rows_by_key),
+    )
+    return rows_by_key, ok_days
+
+
+def fetch_yfinance_earnings_fallback() -> dict[str, dict[str, Any]]:
+    """
+    備援機制：當 Nasdaq API 被擋或失敗時，針對核心 6 檔 (TSM, NVDA, AAPL, MU, AMD, AVGO)
+    改用 yfinance.Ticker(sym).get_calendar()（不使用 get_earnings_dates()）補齊未來財報日期。
+    """
+    try:
+        import yfinance as yf
+    except ImportError:
+        logger.warning("未安裝 yfinance，略過美股財報備援抓取。")
+        return {}
+
+    rows_by_key: dict[str, dict[str, Any]] = {}
+    for sym in US_TECH_CORE_FALLBACK:
+        meta = US_TECH_WATCHLIST[sym]
+        try:
+            cal = yf.Ticker(sym).get_calendar()
+            if not isinstance(cal, dict):
+                continue
+
+            earn_dates = cal.get("Earnings Date")
+            if isinstance(earn_dates, list) and earn_dates:
+                dt_obj = earn_dates[0]
+            else:
+                dt_obj = earn_dates
+
+            if dt_obj is None:
+                continue
+
+            if isinstance(dt_obj, datetime):
+                us_date_ymd = dt_obj.strftime("%Y-%m-%d")
+            elif isinstance(dt_obj, date):
+                us_date_ymd = dt_obj.strftime("%Y-%m-%d")
+            else:
+                us_date_ymd = str(dt_obj)[:10]
+
+            if not re.match(r"^\d{4}-\d{2}-\d{2}$", us_date_ymd):
+                continue
+
+            eps_avg = cal.get("Earnings Average")
+            forecast_val = f"${float(eps_avg):.2f}" if eps_avg is not None else None
+            event_key = make_us_earnings_event_key(sym, us_date_ymd)
+
+            rows_by_key[event_key] = {
+                "event_key": event_key,
+                "event_time": _eastern_to_taipei_iso(us_date_ymd, 16, 30),
+                "country": "US",
+                "title": f"{meta['name']} ({sym}) 季度財報",
+                "importance": int(meta.get("importance", 3)),
+                "previous_val": None,
+                "forecast_val": forecast_val,
+                "actual_val": None,
+                "impact_label": "pending",
+                "tw_note": meta["tw_note"],
+            }
+        except Exception as exc:
+            logger.warning("yfinance 備援抓取 %s 財報日失敗（略過）: %s", sym, exc)
+
+    logger.info("美股財報【yfinance 備援】補齊核心科技股 %d 場。", len(rows_by_key))
+    return rows_by_key
+
+
+def enrich_earnings_with_finnhub(rows_by_key: dict[str, dict[str, Any]]) -> None:
+    """選配 Finnhub：若設定 FINNHUB_API_KEY，補上已公佈 EPS 實際值與客觀 impact_label"""
+    api_key = os.environ.get("FINNHUB_API_KEY", "").strip()
+    if not api_key:
+        return
+
+    today = now_tw().date()
+    from_ymd = (today - timedelta(days=1)).strftime("%Y-%m-%d")
+    to_ymd = (today + timedelta(days=14)).strftime("%Y-%m-%d")
+
+    resp = safe_http_get(
+        FINNHUB_EARNINGS_URL,
+        logger=logger,
+        timeout=10,
+        params={"from": from_ymd, "to": to_ymd, "token": api_key},
+    )
+    if resp is None:
+        return
+
+    try:
+        items = resp.json().get("earningsCalendar") or []
+    except Exception as exc:
+        logger.warning("解析 Finnhub 財報 JSON 失敗: %s", exc)
+        return
+
+    updated = 0
+    for item in items:
+        sym = str(item.get("symbol", "")).upper().strip()
+        us_date = str(item.get("date", "")).strip()
+        if sym not in US_TECH_WATCHLIST or not re.match(r"^\d{4}-\d{2}-\d{2}$", us_date):
+            continue
+
+        meta = US_TECH_WATCHLIST[sym]
+        event_key = make_us_earnings_event_key(sym, us_date)
+        eps_actual = item.get("epsActual")
+        eps_est = item.get("epsEstimate")
+
+        actual_str = f"${float(eps_actual):.2f}" if eps_actual is not None else None
+        est_str = f"${float(eps_est):.2f}" if eps_est is not None else None
+
+        impact_label = "pending"
+        if eps_actual is not None and eps_est is not None:
+            diff = float(eps_actual) - float(eps_est)
+            if diff > 0.01:
+                impact_label = "bullish_tw"
+            elif diff < -0.01:
+                impact_label = "bearish_tw"
+            else:
+                impact_label = "neutral"
+        elif eps_actual is not None:
+            impact_label = "neutral"
+
+        if event_key in rows_by_key:
+            if est_str and not rows_by_key[event_key].get("forecast_val"):
+                rows_by_key[event_key]["forecast_val"] = est_str
+            if actual_str is not None:
+                rows_by_key[event_key]["actual_val"] = actual_str
+                rows_by_key[event_key]["impact_label"] = impact_label
+            updated += 1
+        else:
+            hour_slot = str(item.get("hour", "")).lower().strip()
+            et_hour, et_min = (8, 0) if hour_slot == "bmo" else (16, 30)
+            session = "盤前" if hour_slot == "bmo" else ("盤後" if hour_slot == "amc" else "")
+            rows_by_key[event_key] = {
+                "event_key": event_key,
+                "event_time": _eastern_to_taipei_iso(us_date, et_hour, et_min),
+                "country": "US",
+                "title": f"{meta['name']} ({sym}) 季度財報（{session}）" if session else f"{meta['name']} ({sym}) 季度財報",
+                "importance": int(meta.get("importance", 3)),
+                "previous_val": None,
+                "forecast_val": est_str,
+                "actual_val": actual_str,
+                "impact_label": impact_label,
+                "tw_note": meta["tw_note"],
+            }
+            updated += 1
+
+    logger.info("美股財報【Finnhub 增強】已補齊／更新 %d 筆關鍵科技股財報數據。", updated)
+
+
+def collect_us_tech_earnings_rows() -> list[dict[str, Any]]:
+    rows_by_key, ok_days = fetch_nasdaq_earnings()
+    if ok_days == 0:
+        logger.warning("Nasdaq 財報 API 全數失敗或遭限流，啟動 yfinance 核心 6 檔備援...")
+        rows_by_key = fetch_yfinance_earnings_fallback()
+    enrich_earnings_with_finnhub(rows_by_key)
+    return list(rows_by_key.values())
+
+
+# ============================================================================
+# Main Entrypoint
+# ============================================================================
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="同步美國 ForexFactory 總經日曆與台股法說會（雙軌抓取）至 Supabase"
+        description="同步台美日總經日曆、央行利率決議、台股法說會與美股關鍵科技股財報至 Supabase"
+    )
+    parser.add_argument(
+        "--scope",
+        choices=["all", "macro", "earnings"],
+        default="all",
+        help="同步範圍：all（全部）、macro（總經／央行／台股法說）、earnings（美股科技股財報）",
     )
     parser.add_argument(
         "--dry-run",
@@ -572,44 +1022,106 @@ def main() -> int:
     )
     args = parser.parse_args()
 
-    us_filtered = fetch_us_calendar_raw()
-    tw_track_a_raw = fetch_tw_conferences_track_a()
-    tw_track_b_rows = fetch_tw_conferences_track_b()
+    run_macro = args.scope in ("all", "macro")
+    run_earnings = args.scope in ("all", "earnings")
+
+    ff_filtered: list[dict[str, Any]] = []
+    cbc_notice: dict[str, Any] = {}
+    tw_track_a_raw: list[dict[str, str]] = []
+    tw_track_b_rows: list[dict[str, Any]] = []
+    earnings_rows: list[dict[str, Any]] = []
+
+    if run_macro:
+        ff_filtered = fetch_ff_calendar_raw()
+        cbc_notice = detect_cbc_official_notices()
+        tw_track_a_raw = fetch_tw_conferences_track_a()
+        tw_track_b_rows = fetch_tw_conferences_track_b()
+
+    if run_earnings:
+        earnings_rows = collect_us_tech_earnings_rows()
 
     if args.dry_run:
-        tw_rows = build_tw_conference_rows(
-            tw_track_a_raw, tw_track_b_rows, dry_run=True
+        ff_preview_by_key = {
+            item["event_key"]: {
+                "event_key": item["event_key"],
+                "event_time": item["event_time"],
+                "country": item["country"],
+                "title": item["raw_title"],
+                "importance": item["importance"],
+                "previous_val": item["previous_val"],
+                "forecast_val": item["forecast_val"],
+                "actual_val": item["actual_val"],
+                "impact_label": "pending" if item["actual_val"] is None else "neutral",
+                "tw_note": None,
+            }
+            for item in ff_filtered
+        }
+        cb_rows = load_central_bank_rows(ff_preview_by_key, cbc_notice) if run_macro else []
+        tw_conf_rows = (
+            build_tw_conference_rows(tw_track_a_raw, tw_track_b_rows, dry_run=True)
+            if run_macro
+            else []
         )
-        print("\n=== [DRY-RUN] fetch_calendar.py 台美日曆與法說會抓取摘要 ===")
-        print(f"美國 ForexFactory 重點事件：{len(us_filtered)} 筆")
-        print(
-            f"台股法說會：軌道 A (TWSE/TPEx) = {len(tw_track_a_raw)} 筆 | 軌道 B (MOPSOV) = {len(tw_track_b_rows)} 筆 | 合併去重後 = {len(tw_rows)} 筆"
-        )
-        for sample in tw_rows[:5]:
+
+        print(f"\n=== [DRY-RUN] fetch_calendar.py (--scope {args.scope}) 抓取摘要 ===")
+        if run_macro:
+            print(f"1. ForexFactory (USD + JPY BOJ)：{len(ff_filtered)} 筆")
+            print(f"2. 央行日程種子 (CBC + BOJ 未來90天)：{len(cb_rows)} 筆")
+            for cb in cb_rows[:4]:
+                print(
+                    f"   - [{cb['event_key']}] {cb['event_time']} | {cb['country']} {cb['importance']}★ | {cb['title']}"
+                )
             print(
-                f"  - [{sample['event_key']}] {sample['event_time']} | {sample['importance']}★ | {sample['title']}"
+                f"3. 台股法說會：軌道A={len(tw_track_a_raw)} / 軌道B={len(tw_track_b_rows)} / 合併去重={len(tw_conf_rows)} 筆"
             )
+        if run_earnings:
+            print(f"4. 美股關鍵科技股財報 (昨～未來14天)：{len(earnings_rows)} 筆")
+            for er in earnings_rows[:5]:
+                print(
+                    f"   - [{er['event_key']}] {er['event_time']} | {er['importance']}★ | {er['title']} (預期: {er['forecast_val']})"
+                )
         return 0
 
     supabase = get_supabase_client()
-    us_rows = build_us_event_rows(supabase, us_filtered)
-    tw_rows = build_tw_conference_rows(
-        tw_track_a_raw, tw_track_b_rows, dry_run=False
-    )
+    merged_by_key: dict[str, dict[str, Any]] = {}
 
-    all_rows = us_rows + tw_rows
+    if run_macro:
+        ff_rows = build_ff_event_rows(supabase, ff_filtered)
+        ff_by_key = {row["event_key"]: row for row in ff_rows}
+        for row in ff_rows:
+            merged_by_key[row["event_key"]] = row
+
+        # 央行靜態日程覆蓋／合併 BOJ 與 CBC（保留 ForexFactory 前值／預期／公佈值）
+        cb_rows = load_central_bank_rows(ff_by_key, cbc_notice)
+        for row in cb_rows:
+            merged_by_key[row["event_key"]] = row
+
+        tw_conf_rows = build_tw_conference_rows(
+            tw_track_a_raw, tw_track_b_rows, dry_run=False
+        )
+        for row in tw_conf_rows:
+            merged_by_key[row["event_key"]] = row
+
+    if run_earnings:
+        for row in earnings_rows:
+            merged_by_key[row["event_key"]] = row
+
+    all_rows = list(merged_by_key.values())
     if not all_rows:
-        logger.info("本次無可寫入之台美財經日曆事件。")
+        logger.info("本次無可寫入之財經日曆事件。")
         return 0
 
-    supabase.table("economic_events").upsert(
-        all_rows, on_conflict="event_key"
-    ).execute()
+    # 分批 upsert 避免單次 payload 過大
+    for start in range(0, len(all_rows), 200):
+        batch = all_rows[start : start + 200]
+        supabase.table("economic_events").upsert(
+            batch, on_conflict="event_key"
+        ).execute()
+
     logger.info(
-        "已成功 upsert %d 筆財經日曆事件至 Supabase economic_events（美國 %d 筆、台股法說會 %d 筆）。",
+        "已成功 upsert %d 筆事件至 Supabase economic_events（scope=%s）。",
         len(all_rows),
-        len(us_rows),
-        len(tw_rows),
+        args.scope,
     )
     return 0
 
