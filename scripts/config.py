@@ -150,6 +150,137 @@ US_TECH_WATCHLIST: dict[str, dict[str, Any]] = {
 
 US_TECH_CORE_FALLBACK: tuple[str, ...] = ("TSM", "NVDA", "AAPL", "MU", "AMD", "AVGO")
 
+# 政府部會公告白名單：標題或摘要須命中至少一詞才保留（濾除民生／治安／地方活動雜訊）
+GOV_INDUSTRY_KEYWORDS: tuple[str, ...] = (
+    "半導體",
+    "AI",
+    "算力",
+    "電價",
+    "能源",
+    "綠能",
+    "重電",
+    "儲能",
+    "軍工",
+    "無人機",
+    "關稅",
+    "匯率",
+    "減稅",
+    "當沖",
+    "ETF",
+    "房市",
+    "信用管制",
+    "投資台灣",
+    "國發基金",
+    "外銷訂單",
+    "工業生產",
+    "出口",
+    "生技",
+    "航運",
+    "補貼",
+    "供應鏈",
+    "科技",
+    "經濟",
+    "金融",
+    "股市",
+)
+
+# 四大情報層多來源 RSS 設定（政府政策層、台灣財經媒體層、國際連動層；另搭配官方重訊與處置股 JSON 層）
+# 註：資料庫 flash_news.category 允許值為 us_market | tw_stock | macro | mops | industry，
+# 政府政策新聞統一歸類於 macro 並搭配「政策／行政院／經濟部」標籤呈現。
+NEWS_SOURCES: list[dict[str, Any]] = [
+    # 1. 政府政策層 (category='macro', 需通過 GOV_INDUSTRY_KEYWORDS 預過濾)
+    {
+        "name": "行政院",
+        "layer": "政府政策",
+        "url": "https://www.ey.gov.tw/RSS_Content.aspx?ModuleType=3",
+        "hint_category": "macro",
+        "require_gov_filter": True,
+        "max_entries": 12,
+    },
+    {
+        "name": "行政院院會",
+        "layer": "政府政策",
+        "url": "https://www.ey.gov.tw/RSS_Content.aspx?ModuleType=6",
+        "hint_category": "macro",
+        "require_gov_filter": True,
+        "max_entries": 10,
+    },
+    {
+        "name": "經濟部",
+        "layer": "政府政策",
+        "url": "https://www.moea.gov.tw/MNS/populace/news/NewsRSSdetail.aspx?Kind=1",
+        "hint_category": "macro",
+        "require_gov_filter": True,
+        "max_entries": 12,
+    },
+    {
+        "name": "財經部會",
+        "layer": "政府政策",
+        "url": "https://news.google.com/rss/search?q=(site:fsc.gov.tw+OR+site:ndc.gov.tw+OR+site:mof.gov.tw)+when:2d&hl=zh-TW&gl=TW&ceid=TW:zh-Hant",
+        "hint_category": "macro",
+        "require_gov_filter": True,
+        "max_entries": 10,
+    },
+    # 2. 台灣財經媒體層 (category='tw_stock' / 'industry')
+    {
+        "name": "財訊",
+        "layer": "台灣財經媒體",
+        "url": "https://news.google.com/rss/search?q=site:wealth.com.tw+when:2d&hl=zh-TW&gl=TW&ceid=TW:zh-Hant",
+        "hint_category": "industry",
+        "require_gov_filter": False,
+        "max_entries": 10,
+    },
+    {
+        "name": "鉅亨網",
+        "layer": "台灣財經媒體",
+        "url": "https://news.cnyes.com/rss/v1/news/category/headline",
+        "hint_category": "tw_stock",
+        "require_gov_filter": False,
+        "max_entries": 10,
+    },
+    {
+        "name": "中央社",
+        "layer": "台灣財經媒體",
+        "url": "https://feeds.feedburner.com/rsscna/finance",
+        "hint_category": "tw_stock",
+        "require_gov_filter": False,
+        "max_entries": 10,
+    },
+    {
+        "name": "台股精選媒體",
+        "layer": "台灣財經媒體",
+        "url": "https://news.google.com/rss/search?q=(site:money.udn.com+OR+site:ctee.com.tw+OR+site:technews.tw)+(台股+OR+台積電+OR+AI+OR+半導體+OR+外資)+when:1d&hl=zh-TW&gl=TW&ceid=TW:zh-Hant",
+        "hint_category": "tw_stock",
+        "require_gov_filter": False,
+        "max_entries": 12,
+    },
+    # 3. 國際連動層 (category='us_market')
+    {
+        "name": "CNBC Finance",
+        "layer": "國際連動",
+        "url": "https://search.cnbc.com/rs/search/combinedcms/view.xml?partnerId=wrss01&id=10000664",
+        "hint_category": "us_market",
+        "require_gov_filter": False,
+        "max_entries": 8,
+    },
+    {
+        "name": "CNBC Tech",
+        "layer": "國際連動",
+        "url": "https://search.cnbc.com/rs/search/combinedcms/view.xml?partnerId=wrss01&id=19854910",
+        "hint_category": "us_market",
+        "require_gov_filter": False,
+        "max_entries": 8,
+    },
+    {
+        "name": "國際半導體總經",
+        "layer": "國際連動",
+        "url": "https://news.google.com/rss/search?q=(TSMC+OR+NVIDIA+OR+Micron+OR+ASML+OR+%22Federal+Reserve%22)+when:1d&hl=en-US&gl=US&ceid=US:en",
+        "hint_category": "us_market",
+        "require_gov_filter": False,
+        "max_entries": 10,
+    },
+]
+
 DEFAULT_HEADERS = {
     "User-Agent": (
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "

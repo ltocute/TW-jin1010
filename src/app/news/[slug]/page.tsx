@@ -30,7 +30,7 @@ interface NewsDetailPageProps {
 const CATEGORY_LABEL: Record<FlashNewsCategory, string> = {
   us_market: "美股連動",
   tw_stock: "台股盤況",
-  macro: "總經數據",
+  macro: "總經／政策",
   mops: "台股重訊",
   industry: "產業動態",
 };

@@ -49,14 +49,14 @@ const CATEGORY_TABS: { key: CategoryFilter; label: string }[] = [
   { key: "us_market", label: "美股連動" },
   { key: "mops", label: "台股重訊" },
   { key: "tw_stock", label: "台股盤況" },
-  { key: "macro", label: "總經" },
+  { key: "macro", label: "總經／政策" },
   { key: "industry", label: "產業" },
 ];
 
 const CATEGORY_LABEL_MAP: Record<FlashNewsCategory, string> = {
   us_market: "美股連動",
   tw_stock: "台股盤況",
-  macro: "總經數據",
+  macro: "總經／政策",
   mops: "台股重訊",
   industry: "產業動態",
 };
