@@ -29,7 +29,12 @@ load_dotenv(REPO_ROOT / ".env", override=False)
 # 核心常數與分層模型鏈（依真實配額分流，完全移除舊版 gemini-2.5-*）
 NEWS_MODEL_CHAIN: list[str] = ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite"]
 CALENDAR_MODEL_CHAIN: list[str] = ["gemini-3.1-flash-lite", "gemini-3.5-flash-lite"]
-REPORT_MODEL_CHAIN: list[str] = ["gemini-4-hydrogen", "gemini-3.8-flash"]
+REPORT_MODEL_CHAIN: list[str] = [
+    "gemini-4-hydrogen",
+    "gemini-3.8-flash",
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
+]
 HTTP_TIMEOUT = 10  # 秒
 TW_TZ = timezone(timedelta(hours=8))
 
