@@ -11,9 +11,9 @@ import { isSupabaseConfigured } from "@/lib/supabase";
 
 export const revalidate = 60;
 
-const PAGE_TITLE = "台美財經日曆｜美國 CPI、FOMC、非農與台股法說會前值預期公佈值";
+const PAGE_TITLE = "台美日財經日曆｜美國 CPI、FOMC、央行利率與美股科技股財報";
 const PAGE_DESCRIPTION =
-  "即時整理美國 CPI、FOMC 利率決議、初領失業金、核心 PCE 與台灣央行、外銷訂單、上市櫃法說會等重點財經日曆，換算台灣時間 UTC+8 並標註對台股影響。";
+  "即時整理美國 CPI、FOMC 利率決議、初領失業金、台灣央行、日本央行與美股關鍵科技股財報等重點財經日曆，換算台灣時間 UTC+8 並標註對台股影響。";
 
 export const metadata: Metadata = {
   title: PAGE_TITLE,

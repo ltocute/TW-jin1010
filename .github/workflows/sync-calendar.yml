@@ -4,12 +4,12 @@ on:
   schedule:
     # 美國重大總經數據公佈尖峰（台灣時間 20:00~03:45，週一晚至週六凌晨，每 15 分鐘，僅跑 macro 快速更新公佈值）
     - cron: "*/15 12-19 * * 1-5"
-    # 其餘時段（每日每 2 小時完整同步總經、央行、台股法說與美股關鍵科技股財報）
+    # 其餘時段（每日每 2 小時完整同步總經、央行與美股關鍵科技股財報）
     - cron: "0 */2 * * *"
   workflow_dispatch:
     inputs:
       scope:
-        description: "選擇同步範圍（all=全部 / macro=總經與央行法說 / earnings=美股科技股財報）"
+        description: "選擇同步範圍（all=全部 / macro=總經與央行 / earnings=美股科技股財報）"
         required: true
         default: "all"
         type: choice
@@ -27,7 +27,7 @@ concurrency:
 
 jobs:
   sync-calendar:
-    name: Sync Macro, Central Banks, TW Conferences & US Tech Earnings
+    name: Sync Macro, Central Banks & US Tech Earnings
     runs-on: ubuntu-latest
     timeout-minutes: 10
 
