@@ -712,13 +712,15 @@ def main() -> int:
 
         slug_value: str | None = None
         if importance >= 4:
-            candidate_slug = slugify_ascii(
+            base_slug = slugify_ascii(
                 rw.slug or "",
                 date_prefix=today_str,
                 fallback_suffix=raw.hash_id,
-            )
+            )[:80].rstrip("-")
+            # 固定附加 6 碼 hash_id 短碼，確保跨批次／同主題 4★ 快訊永不觸發 flash_news_slug_key 衝突
+            candidate_slug = f"{base_slug}-{raw.hash_id[:6]}"
             if candidate_slug in used_slugs:
-                candidate_slug = f"{candidate_slug}-{raw.hash_id[:6]}"
+                candidate_slug = f"{base_slug}-{raw.hash_id[:10]}"
             used_slugs.add(candidate_slug)
             slug_value = candidate_slug
 
@@ -757,13 +759,32 @@ def main() -> int:
         logger.info("經 Gemini 跨來源去重後無新事件需寫入（略過重複=%d）。", skipped_dupes)
         return 0
 
-    supabase.table("flash_news").upsert(
-        rows_to_insert,
-        on_conflict="hash_id",
-        ignore_duplicates=True,
-    ).execute()
+    try:
+        supabase.table("flash_news").upsert(
+            rows_to_insert,
+            on_conflict="hash_id",
+            ignore_duplicates=True,
+        ).execute()
+        written_count = len(rows_to_insert)
+    except Exception as exc:
+        logger.warning("整批寫入 flash_news 發生異常，改採逐筆寫入隔離異常列: %s", exc)
+        written_count = 0
+        for row in rows_to_insert:
+            try:
+                supabase.table("flash_news").upsert(
+                    row,
+                    on_conflict="hash_id",
+                    ignore_duplicates=True,
+                ).execute()
+                written_count += 1
+            except Exception as row_exc:
+                logger.warning(
+                    "略過單筆寫入失敗 (slug=%s): %s", row.get("slug"), row_exc
+                )
+
     logger.info(
-        "已成功寫入 %d 則快訊至 Supabase flash_news（略過跨來源重複=%d、含 %d 則 4★ 以上重點）。",
+        "已成功寫入 %d/%d 則快訊至 Supabase flash_news（略過跨來源重複=%d、含 %d 則 4★ 以上重點）。",
+        written_count,
         len(rows_to_insert),
         skipped_dupes,
         sum(1 for r in rows_to_insert if r["importance"] >= 4),
