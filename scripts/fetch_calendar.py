@@ -45,6 +45,7 @@ from config import (
 logger = configure_logging("fetch_calendar")
 
 FOREX_FACTORY_URL = "https://nfs.faireconomy.media/ff_calendar_thisweek.json"
+TRADINGVIEW_CALENDAR_URL = "https://economic-calendar.tradingview.com/events"
 CBC_NEWS_URL = "https://www.cbc.gov.tw/tw/lp-357-1.html"
 NASDAQ_EARNINGS_URL = "https://api.nasdaq.com/api/calendar/earnings"
 FINNHUB_EARNINGS_URL = "https://finnhub.io/api/v1/calendar/earnings"
@@ -124,6 +125,203 @@ def clean_val(val: Any) -> str | None:
     if not s or s.lower() in ("n/a", "none", "null", "--"):
         return None
     return s
+
+
+def _format_tv_number(val: Any, unit: str | None, scale: str | None = None) -> str | None:
+    if val is None:
+        return None
+    try:
+        num = float(val)
+        formatted = f"{num:g}"
+    except (TypeError, ValueError):
+        formatted = str(val).strip()
+    if not formatted:
+        return None
+
+    scale_str = str(scale or "").strip()
+    unit_str = str(unit or "").strip()
+    if unit_str == "%":
+        return f"{formatted}%"
+    if scale_str:
+        return f"{formatted}{scale_str}"
+    if unit_str in ("$", "¥"):
+        return f"{unit_str}{formatted}"
+    return formatted
+
+
+def _normalize_macro_title(title: str) -> str:
+    t = title.lower()
+    replacements = [
+        ("core retail sales", "retail sales ex autos"),
+        ("unemployment claims", "initial jobless claims"),
+        ("philly fed", "philadelphia fed"),
+        ("m/m", "mom"),
+        ("y/y", "yoy"),
+        ("q/q", "qoq"),
+        ("prelim ", "preliminary "),
+        ("revised ", "final "),
+        ("uom ", "michigan "),
+    ]
+    for old, new in replacements:
+        t = t.replace(old, new)
+    t = re.sub(r"[^a-z0-9\s]", " ", t)
+    return re.sub(r"\s+", " ", t).strip()
+
+
+def fetch_tradingview_calendar_events() -> list[dict[str, Any]]:
+    """
+    免費補齊實際公佈值 (actual_val)：
+    ForexFactory 免費週曆 JSON 不含 actual 欄位，透過 TradingView 公開日曆 API（免 Key）
+    抓取前後 7 天 US / TW / JP 事件，提供已公佈數據之 actual / forecast / previous。
+    """
+    today = now_tw().date()
+    from_iso = f"{(today - timedelta(days=5)).strftime('%Y-%m-%d')}T00:00:00Z"
+    to_iso = f"{(today + timedelta(days=5)).strftime('%Y-%m-%d')}T23:59:59Z"
+
+    resp = safe_http_get(
+        TRADINGVIEW_CALENDAR_URL,
+        logger=logger,
+        timeout=10,
+        params={"from": from_iso, "to": to_iso, "countries": "US,JP,TW"},
+        headers={
+            "Origin": "https://www.tradingview.com",
+            "Referer": "https://www.tradingview.com/",
+        },
+    )
+    if resp is None:
+        logger.warning("TradingView 公佈值 API 暫時無法存取，保留現有數值。")
+        return []
+
+    try:
+        items = resp.json().get("result") or []
+    except Exception as exc:
+        logger.warning("解析 TradingView 日曆 JSON 失敗: %s", exc)
+        return []
+
+    parsed: list[dict[str, Any]] = []
+    for ev in items:
+        raw_date = str(ev.get("date") or "").strip()
+        country = str(ev.get("country") or "").upper().strip()
+        title = str(ev.get("title") or "").strip()
+        if not raw_date or not country or not title:
+            continue
+        try:
+            dt_utc = datetime.fromisoformat(raw_date.replace("Z", "+00:00"))
+        except ValueError:
+            continue
+
+        unit = ev.get("unit")
+        scale = ev.get("scale")
+        parsed.append(
+            {
+                "country": country,
+                "title": title,
+                "norm_title": _normalize_macro_title(title),
+                "dt_utc": dt_utc,
+                "actual_val": _format_tv_number(ev.get("actual"), unit, scale),
+                "forecast_val": _format_tv_number(ev.get("forecast"), unit, scale),
+                "previous_val": _format_tv_number(ev.get("previous"), unit, scale),
+                "raw_actual": ev.get("actual"),
+                "raw_forecast": ev.get("forecast"),
+            }
+        )
+
+    actual_count = sum(1 for e in parsed if e["actual_val"] is not None)
+    logger.info(
+        "TradingView 公開日曆抓取完成：共 %d 筆（其中 %d 筆已有實際公佈值）。",
+        len(parsed),
+        actual_count,
+    )
+    return parsed
+
+
+def match_tradingview_actual(
+    *,
+    event_key: str,
+    country: str,
+    event_time_iso: str,
+    raw_title: str,
+    tv_events: list[dict[str, Any]],
+) -> dict[str, Any] | None:
+    """依國別、公佈時間視窗與標準化標題，比對最符合的 TradingView 事件以取得 actual_val"""
+    if not tv_events:
+        return None
+    try:
+        target_dt = datetime.fromisoformat(event_time_iso).astimezone(timezone.utc)
+    except ValueError:
+        return None
+
+    # 1. 台灣央行 / 日本央行利率決議專屬精準匹配（時間容許 ±6 小時）
+    if event_key.startswith("cbc_rate_") or event_key.startswith("boj_rate_"):
+        for ev in tv_events:
+            if ev["country"] != country:
+                continue
+            if abs((ev["dt_utc"] - target_dt).total_seconds()) > 6 * 3600:
+                continue
+            if "interest rate" in ev["norm_title"]:
+                return ev
+        return None
+
+    # 2. 美國總經數據匹配（時間容許 ±90 分鐘 + 標題相似度）
+    norm_target = _normalize_macro_title(raw_title)
+    target_tokens = set(norm_target.split())
+    best_match: dict[str, Any] | None = None
+    best_score = 0.0
+
+    for ev in tv_events:
+        if ev["country"] != country:
+            continue
+        if abs((ev["dt_utc"] - target_dt).total_seconds()) > 90 * 60:
+            continue
+
+        cand_norm = ev["norm_title"]
+        if cand_norm == norm_target:
+            return ev
+
+        cand_tokens = set(cand_norm.split())
+        if not target_tokens or not cand_tokens:
+            continue
+
+        # 防止 Core / Ex-Autos 與非 Core 互相誤配
+        target_is_core = ("core" in target_tokens) or ("ex" in target_tokens)
+        cand_is_core = ("core" in cand_tokens) or ("ex" in cand_tokens)
+        if target_is_core != cand_is_core:
+            continue
+
+        overlap = len(target_tokens & cand_tokens)
+        union = len(target_tokens | cand_tokens)
+        score = overlap / union
+        if score > best_score and score >= 0.55:
+            best_score = score
+            best_match = ev
+
+    return best_match
+
+
+def apply_tv_actuals_to_ff_items(
+    ff_items: list[dict[str, Any]], tv_events: list[dict[str, Any]]
+) -> int:
+    """將 TradingView 已公佈之 actual_val 回填至 ForexFactory 事件清單"""
+    matched_actuals = 0
+    for item in ff_items:
+        if item.get("actual_val") is not None:
+            continue
+        tv_match = match_tradingview_actual(
+            event_key=item["event_key"],
+            country=item["country"],
+            event_time_iso=item["event_time"],
+            raw_title=item["raw_title"],
+            tv_events=tv_events,
+        )
+        if tv_match and tv_match["actual_val"] is not None:
+            item["actual_val"] = tv_match["actual_val"]
+            if not item.get("forecast_val") and tv_match.get("forecast_val"):
+                item["forecast_val"] = tv_match["forecast_val"]
+            if not item.get("previous_val") and tv_match.get("previous_val"):
+                item["previous_val"] = tv_match["previous_val"]
+            matched_actuals += 1
+    logger.info("已透過 TradingView 成功補齊 %d 筆 ForexFactory 實際公佈值。", matched_actuals)
+    return matched_actuals
 
 
 # ============================================================================
@@ -373,6 +571,7 @@ def detect_cbc_official_notices() -> dict[str, Any]:
 def load_central_bank_rows(
     ff_rows_by_key: dict[str, dict[str, Any]],
     cbc_notice: dict[str, Any],
+    tv_events: list[dict[str, Any]] | None = None,
     window_days: int = 90,
 ) -> list[dict[str, Any]]:
     """載入 scripts/data/central_banks.json 中「昨日至未來 90 天內」的 CBC / BOJ 會議並合併 ForexFactory BOJ 數值"""
@@ -404,23 +603,45 @@ def load_central_bank_rows(
 
         event_key = f"cbc_rate_{d_str.replace('-', '')}"
         time_tw = str(item.get("time_tw", "16:30")).strip()
+        event_time_iso = f"{d_str}T{time_tw}:00+08:00"
         tw_note = str(item.get("tw_note", "")).strip()
         if d_str == today_ymd and cbc_notice.get("today_press_release"):
             tw_note = f"【央行已發布決議新聞稿】{tw_note}"
 
+        tv_match = match_tradingview_actual(
+            event_key=event_key,
+            country="TW",
+            event_time_iso=event_time_iso,
+            raw_title="Interest Rate Decision",
+            tv_events=tv_events or [],
+        )
+        prev_val = tv_match["previous_val"] if tv_match else None
+        fcst_val = tv_match["forecast_val"] if tv_match else None
+        act_val = tv_match["actual_val"] if tv_match else None
+        impact_lbl = "pending"
+        if act_val is not None:
+            impact_lbl = "neutral"
+            if tv_match and tv_match.get("raw_actual") is not None and tv_match.get("raw_forecast") is not None:
+                diff = float(tv_match["raw_actual"]) - float(tv_match["raw_forecast"])
+                # 利率低於預期偏鴿利多股市、高於預期偏鷹偏緊
+                if diff < -0.01:
+                    impact_lbl = "bullish_tw"
+                elif diff > 0.01:
+                    impact_lbl = "bearish_tw"
+
         rows.append(
             {
                 "event_key": event_key,
-                "event_time": f"{d_str}T{time_tw}:00+08:00",
+                "event_time": event_time_iso,
                 "country": "TW",
                 "title": str(
                     item.get("title", "台灣央行 (CBC) 理監事聯席會議利率決議")
                 ),
                 "importance": 3,
-                "previous_val": None,
-                "forecast_val": None,
-                "actual_val": None,
-                "impact_label": "pending",
+                "previous_val": prev_val,
+                "forecast_val": fcst_val,
+                "actual_val": act_val,
+                "impact_label": impact_lbl,
                 "tw_note": tw_note,
             }
         )
@@ -740,11 +961,14 @@ def main() -> int:
     run_earnings = args.scope in ("all", "earnings")
 
     ff_filtered: list[dict[str, Any]] = []
+    tv_events: list[dict[str, Any]] = []
     cbc_notice: dict[str, Any] = {}
     earnings_rows: list[dict[str, Any]] = []
 
     if run_macro:
         ff_filtered = fetch_ff_calendar_raw()
+        tv_events = fetch_tradingview_calendar_events()
+        apply_tv_actuals_to_ff_items(ff_filtered, tv_events)
         cbc_notice = detect_cbc_official_notices()
 
     if run_earnings:
@@ -767,16 +991,22 @@ def main() -> int:
             for item in ff_filtered
         }
         cb_rows = (
-            load_central_bank_rows(ff_preview_by_key, cbc_notice) if run_macro else []
+            load_central_bank_rows(ff_preview_by_key, cbc_notice, tv_events)
+            if run_macro
+            else []
         )
 
         print(f"\n=== [DRY-RUN] fetch_calendar.py (--scope {args.scope}) 抓取摘要 ===")
         if run_macro:
-            print(f"1. ForexFactory (USD + JPY BOJ)：{len(ff_filtered)} 筆")
-            print(f"2. 央行日程種子 (CBC + BOJ 未來90天)：{len(cb_rows)} 筆")
+            print(f"1. ForexFactory + TradingView 公佈值 ({len(ff_filtered)} 筆)：")
+            for ev in ff_filtered:
+                print(
+                    f"   - [{ev['event_key']}] {ev['raw_title']} | 前值={ev['previous_val']} 預期={ev['forecast_val']} 公佈={ev['actual_val']}"
+                )
+            print(f"2. 央行日程種子 (CBC + BOJ 未來90天：{len(cb_rows)} 筆)：")
             for cb in cb_rows[:4]:
                 print(
-                    f"   - [{cb['event_key']}] {cb['event_time']} | {cb['country']} {cb['importance']}★ | {cb['title']}"
+                    f"   - [{cb['event_key']}] {cb['event_time']} | {cb['country']} {cb['importance']}★ | {cb['title']} | 前值={cb['previous_val']} 預期={cb['forecast_val']} 公佈={cb['actual_val']}"
                 )
         if run_earnings:
             print(f"3. 美股關鍵科技股財報 (昨～未來14天)：{len(earnings_rows)} 筆")
@@ -795,7 +1025,7 @@ def main() -> int:
         for row in ff_rows:
             merged_by_key[row["event_key"]] = row
 
-        cb_rows = load_central_bank_rows(ff_by_key, cbc_notice)
+        cb_rows = load_central_bank_rows(ff_by_key, cbc_notice, tv_events)
         for row in cb_rows:
             merged_by_key[row["event_key"]] = row
 
