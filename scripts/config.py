@@ -8,6 +8,7 @@ from __future__ import annotations
 import logging
 import os
 import re
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -25,8 +26,10 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 load_dotenv(REPO_ROOT / ".env.local", override=False)
 load_dotenv(REPO_ROOT / ".env", override=False)
 
-# 核心常數（支援透過環境變數 GEMINI_MODEL 覆寫，預設使用 Google 最新免費推薦模型）
-GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
+# 核心常數與分層模型鏈（依真實配額分流，完全移除舊版 gemini-2.5-*）
+NEWS_MODEL_CHAIN: list[str] = ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite"]
+CALENDAR_MODEL_CHAIN: list[str] = ["gemini-3.1-flash-lite", "gemini-3.5-flash-lite"]
+REPORT_MODEL_CHAIN: list[str] = ["gemini-4-hydrogen", "gemini-3.8-flash"]
 HTTP_TIMEOUT = 10  # 秒
 TW_TZ = timezone(timedelta(hours=8))
 
@@ -348,7 +351,7 @@ def get_supabase_client() -> Any:
 
 
 def get_gemini_client() -> Any:
-    """初始化新版 google-genai Client（搭配 GEMINI_MODEL = gemini-2.5-flash）"""
+    """初始化新版 google-genai Client（搭配分層模型鏈使用）"""
     from google import genai
 
     api_key = os.environ.get("GEMINI_API_KEY", "").strip()
@@ -357,6 +360,94 @@ def get_gemini_client() -> Any:
             "缺少 GEMINI_API_KEY 環境變數，請於 .env.local 或 GitHub Secrets 設定。"
         )
     return genai.Client(api_key=api_key)
+
+
+def _is_rate_limit_error(exc: Exception) -> bool:
+    code = getattr(exc, "code", None) or getattr(exc, "status_code", None)
+    if code == 429:
+        return True
+    msg = str(exc).upper()
+    return "429" in msg or "RESOURCE_EXHAUSTED" in msg or "RATE_LIMIT" in msg
+
+
+def call_gemini_with_fallback(
+    prompt: str,
+    schema: Any,
+    model_chain: list[str],
+    *,
+    system_instruction: str | None = None,
+    temperature: float = 0.2,
+    logger: logging.Logger | None = None,
+    retry_wait_seconds: int = 20,
+) -> Any | None:
+    """
+    統一 Gemini 呼叫與 429 降級切換工具：
+    - 依序嘗試 model_chain 中的每個模型
+    - 遇 429 限流時印出觸發限流的模型名稱與完整錯誤類別，先等 20 秒重試 1 次
+    - 若重試仍 429，立即切換至 model_chain 下一個模型；全數耗盡才回傳 None
+    """
+    from google.genai import types
+
+    log = logger or logging.getLogger("gemini_fallback")
+    client = get_gemini_client()
+
+    config = types.GenerateContentConfig(
+        system_instruction=system_instruction,
+        response_mime_type="application/json",
+        response_schema=schema,
+        temperature=temperature,
+    )
+
+    for model_idx, model_name in enumerate(model_chain):
+        for attempt in range(1, 3):
+            try:
+                response = client.models.generate_content(
+                    model=model_name,
+                    contents=prompt,
+                    config=config,
+                )
+                return schema.model_validate_json(response.text)
+            except Exception as exc:
+                err_type = f"{type(exc).__module__}.{type(exc).__name__}"
+                if _is_rate_limit_error(exc):
+                    log.warning(
+                        "[Gemini 429 限流] 模型=%s | 第 %d/2 次嘗試 | 錯誤類別=%s | 訊息=%s",
+                        model_name,
+                        attempt,
+                        err_type,
+                        str(exc)[:300],
+                    )
+                    if attempt == 1:
+                        log.warning(
+                            "等待 %d 秒後重試同一模型 %s...",
+                            retry_wait_seconds,
+                            model_name,
+                        )
+                        time.sleep(retry_wait_seconds)
+                        continue
+                    if model_idx + 1 < len(model_chain):
+                        log.warning(
+                            "模型 %s 重試仍觸發 429，立即切換至下一個模型：%s",
+                            model_name,
+                            model_chain[model_idx + 1],
+                        )
+                    break
+
+                log.warning(
+                    "[Gemini 呼叫失敗] 模型=%s | 錯誤類別=%s | 訊息=%s",
+                    model_name,
+                    err_type,
+                    str(exc)[:300],
+                )
+                if model_idx + 1 < len(model_chain):
+                    log.warning("切換至備援模型：%s", model_chain[model_idx + 1])
+                break
+
+    log.error(
+        "model_chain %s 所有模型皆已耗盡或失敗，回傳 None 交由呼叫端執行降級備援。",
+        model_chain,
+    )
+    return None
 
 
 def safe_http_get(

@@ -39,15 +39,15 @@ except ImportError:
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from config import (
     COMPLIANCE_SYSTEM_RULE,
-    GEMINI_MODEL,
     GOV_INDUSTRY_KEYWORDS,
+    NEWS_MODEL_CHAIN,
     NEWS_SOURCES,
     TW_BLUE_CHIP_CODES,
     TW_TZ,
+    call_gemini_with_fallback,
     configure_logging,
     enforce_compliance_text,
     fetch_tw_mops_announcements,
-    get_gemini_client,
     get_supabase_client,
     now_tw,
     parse_roc_datetime,
@@ -57,7 +57,11 @@ from config import (
 
 logger = configure_logging("fetch_news")
 
-MAX_ITEMS_PER_RUN = 20
+# 硬性 TPM 煞車參數
+MAX_ITEMS_PER_RUN = 15
+MAX_SUMMARY_CHARS = 120
+EXISTING_TITLES_HOURS = 3
+EXISTING_TITLES_LIMIT = 20
 TWSE_PUNISH_URL = "https://www.twse.com.tw/rwd/zh/announcement/punish?response=json"
 
 # 第一段降噪：排除例行行政雜訊黑名單主旨
@@ -256,7 +260,7 @@ def fetch_rss_layers() -> tuple[list[RawNewsItem], list[SourceStat]]:
                     RawNewsItem(
                         hash_id=make_hash_id(link, title),
                         title=title,
-                        summary=summary[:400],
+                        summary=summary[:MAX_SUMMARY_CHARS],
                         source_name=name,
                         source_url=link,
                         published_at=parse_rss_published(entry),
@@ -324,7 +328,7 @@ def fetch_mops_items() -> tuple[list[RawNewsItem], list[SourceStat]]:
             RawNewsItem(
                 hash_id=make_hash_id(source_url, title),
                 title=title,
-                summary=ann["description"][:400],
+                summary=strip_html(ann["description"])[:MAX_SUMMARY_CHARS],
                 source_name=source_name,
                 source_url=source_url,
                 published_at=ann["published_at"],
@@ -388,7 +392,7 @@ def fetch_twse_punish_item() -> tuple[list[RawNewsItem], SourceStat]:
     item = RawNewsItem(
         hash_id=make_hash_id(f"twse-punish-{today_ymd}", ",".join(sorted(seen_codes))),
         title=title,
-        summary="證交所今日最新處置有價證券清單：" + "；".join(summary_lines),
+        summary=("證交所今日最新處置有價證券：" + "；".join(summary_lines))[:MAX_SUMMARY_CHARS],
         source_name="證交所",
         source_url="https://www.twse.com.tw/zh/announcement/punish.html",
         published_at=now_tw().isoformat(timespec="seconds"),
@@ -446,7 +450,7 @@ def select_balanced_candidates(
 def fetch_existing_hashes_and_recent_titles(
     supabase, candidates: list[RawNewsItem]
 ) -> tuple[set[str], list[str]]:
-    """一次查詢已存在 hash_id 與過去 4 小時最新 25 則已發佈標題（供 Gemini 跨來源去重）"""
+    """一次查詢已存在 hash_id 與過去 3 小時最新 20 則已發佈標題（僅帶標題、不帶內文）"""
     all_hashes = list({item.hash_id for item in candidates})
     existing_hashes: set[str] = set()
 
@@ -462,13 +466,15 @@ def fetch_existing_hashes_and_recent_titles(
             if row.get("hash_id"):
                 existing_hashes.add(str(row["hash_id"]))
 
-    since_4h = (now_tw() - timedelta(hours=4)).isoformat(timespec="seconds")
+    since_window = (now_tw() - timedelta(hours=EXISTING_TITLES_HOURS)).isoformat(
+        timespec="seconds"
+    )
     recent_res = (
         supabase.table("flash_news")
         .select("title")
-        .gte("published_at", since_4h)
+        .gte("published_at", since_window)
         .order("published_at", desc=True)
-        .limit(25)
+        .limit(EXISTING_TITLES_LIMIT)
         .execute()
     )
     recent_titles = [
@@ -477,67 +483,131 @@ def fetch_existing_hashes_and_recent_titles(
     return existing_hashes, recent_titles
 
 
-def rewrite_batch_with_gemini(
+def build_batch_prompt(
     items: list[RawNewsItem], existing_titles: list[str]
-) -> list[Any]:
-    """單次 Batch Prompt 呼叫 Gemini（含跨來源去重 skip=true 與著作權／合規護欄）"""
-    from google.genai import types
-
-    BatchNewsResponse = _build_news_schemas()
-    client = get_gemini_client()
+) -> tuple[str, str]:
+    """組裝精簡的單次 Batch Prompt（嚴控字元數 <= 12,000 / 約 8,000 Tokens）"""
     today_str = now_tw().strftime("%Y-%m-%d")
 
-    system_prompt = f"""你是台灣專業財經快訊終端「台股戰情 TW-Jin10」的資深編輯，負責將政府政策、上市櫃重訊、台灣財經媒體與國際半導體新聞改寫為金十數據風格的極速快訊，並補上客觀台股連動解讀。
-
+    system_prompt = f"""你是「台股戰情 TW-Jin10」財經編輯，將政府政策、重訊、台股媒體與國際半導體新聞改寫為精簡金十快訊。
 {COMPLIANCE_SYSTEM_RULE}
-
-【跨來源語意去重規則 — 極重要】
-1. 輸入資料包含 `existing_titles`（過去 4 小時網站已發佈的標題清單）與本次 `candidates`。
-2. 若某則候選新聞與 `existing_titles` 中的任一標題、或與同批次前面（較小 `index`）的候選新聞報導的是**同一事件且沒有實質新數據**，請務必將該則標記為 `"skip": true`（系統會自動過濾不寫入），徹底避免多媒體重複洗版。
-
-【著作權與改寫規範】
-1. 僅根據標題與摘要進行客觀資訊重組，輸出 1~3 句金十風格高密度快訊，**嚴禁全文照抄**原文句子。
-2. 行政院、經濟部及財經部會政策新聞：`category` 歸類為 `macro`，且 `tw_impact` 必須明確點出受惠或受影響的台股產業族群（例如半導體、重電、綠能、儲能、軍工、生技、航運、金融、營建等），嚴禁出現任何個股買賣建議。
-3. `source_name` 請保留簡潔來源名稱（如「財訊」「行政院」「經濟部」「鉅亨網」「中央社」「證交所」「櫃買中心」「CNBC」）。
-4. `importance`（1~5 整數）：僅美股權值劇烈波動、聯準會／央行決策、台積電重大消息或重大產業政策給 4~5 星；僅 `skip=false` 且 `importance >= 4` 才產出英文 SEO `slug`（格式 `{today_str}-short-keyword`），其餘一律回傳 `null`。
-5. `tags`：2~5 個精準標籤，若涉及台股個股請放入 4 碼純數字代號（如 `2330`、`2317`），並可搭配族群詞或政策標籤。
-"""
+【跨來源去重】若候選新聞與 existing_titles 或同批次前面條目為同一事件且無實質新數據，標記 "skip": true。
+【輸出規則】
+1. 僅依標題與摘要客觀重組 1~3 句快訊，嚴禁全文照抄。
+2. 政府政策新聞 category 設為 macro，tw_impact 點出受影響之台股產業族群（嚴禁個股買賣建議）。
+3. source_name 保留精簡名稱（財訊、行政院、經濟部、鉅亨網、中央社、證交所、櫃買中心、CNBC）。
+4. importance 1~5（重大總經／權值劇烈波動／台積電重大消息才給 4~5）；僅 skip=false 且 importance>=4 產出英文 slug（{today_str}-short-keyword），其餘 null。
+5. tags 2~5 個（含台股 4 碼代號或族群詞）。"""
 
     payload = {
-        "existing_titles": existing_titles,
+        "existing_titles": existing_titles[:EXISTING_TITLES_LIMIT],
         "candidates": [
             {
                 "index": idx,
                 "layer": item.layer,
-                "source_name": item.source_name,
-                "hint_category": item.hint_category,
-                "stock_code": item.stock_code,
-                "published_at": item.published_at,
-                "title": item.title,
-                "summary": item.summary,
+                "src": item.source_name,
+                "cat": item.hint_category,
+                "code": item.stock_code,
+                "title": item.title[:80],
+                "summary": strip_html(item.summary)[:MAX_SUMMARY_CHARS],
             }
             for idx, item in enumerate(items)
         ],
     }
 
     user_prompt = (
-        f"請依據 existing_titles 進行跨來源去重，並將以下 {len(items)} 則候選新聞批次改寫為金十風格快訊 JSON：\n"
-        + json.dumps(payload, ensure_ascii=False)
+        f"請去重並批次改寫以下 {len(items)} 則候選新聞：\n"
+        + json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    )
+    return system_prompt, user_prompt
+
+
+def rewrite_batch_with_gemini(
+    items: list[RawNewsItem], existing_titles: list[str]
+) -> list[Any] | None:
+    """單次 Batch Prompt 呼叫 call_gemini_with_fallback（整支腳本絕對最多呼叫 1 次）"""
+    BatchNewsResponse = _build_news_schemas()
+    system_prompt, user_prompt = build_batch_prompt(items, existing_titles)
+    total_chars = len(system_prompt) + len(user_prompt)
+    est_tokens = int(total_chars * 0.65)
+    logger.info(
+        "[TPM 監控] 單次 Batch Prompt 總字元數=%d 字元（預估 ~%d Tokens，候選=%d 則，去重標題=%d 則），模型鏈=%s",
+        total_chars,
+        est_tokens,
+        len(items),
+        len(existing_titles),
+        NEWS_MODEL_CHAIN,
     )
 
-    response = client.models.generate_content(
-        model=GEMINI_MODEL,
-        contents=user_prompt,
-        config=types.GenerateContentConfig(
-            system_instruction=system_prompt,
-            response_mime_type="application/json",
-            response_schema=BatchNewsResponse,
-            temperature=0.2,
-        ),
+    parsed = call_gemini_with_fallback(
+        prompt=user_prompt,
+        schema=BatchNewsResponse,
+        model_chain=NEWS_MODEL_CHAIN,
+        system_instruction=system_prompt,
+        temperature=0.2,
+        logger=logger,
     )
-
-    parsed = BatchNewsResponse.model_validate_json(response.text)
+    if parsed is None:
+        return None
     return parsed.items
+
+
+def _has_cjk(text: str) -> bool:
+    return bool(re.search(r"[\u4e00-\u9fff]", text))
+
+
+def build_rule_based_fallback_rows(items: list[RawNewsItem]) -> list[dict[str, Any]]:
+    """
+    429 全模型鏈耗盡時之「繁體中文規則降級寫入」備援，確保快訊流不開天窗：
+    - 優先保留繁體中文來源（上市櫃重訊、證交所處置股、政府部會與台灣財經媒體）
+    - 嚴格通過合規關鍵字過濾，不捏造 4~5★ 標紅，僅輸出客觀原始摘要
+    """
+    rows: list[dict[str, Any]] = []
+    for raw in items:
+        # 降級模式不直接寫入純英文未翻譯新聞，維持全站繁中閱讀品質
+        if not _has_cjk(raw.title):
+            continue
+
+        clean_summary = strip_html(raw.summary)[:MAX_SUMMARY_CHARS]
+        content = clean_summary if len(clean_summary) >= 15 else raw.title
+
+        importance = raw.forced_importance
+        if importance is None:
+            if raw.stock_code and raw.stock_code in TW_BLUE_CHIP_CODES:
+                importance = 3
+            else:
+                importance = 2
+
+        tags: list[str] = []
+        if raw.stock_code:
+            tags.append(raw.stock_code)
+        for ft in raw.forced_tags:
+            if ft and ft not in tags:
+                tags.append(ft)
+        if not tags:
+            tags.append(raw.source_name)
+
+        final_category = "macro" if raw.layer == "政府政策" else raw.hint_category
+        if final_category not in ("us_market", "tw_stock", "macro", "mops", "industry"):
+            final_category = "tw_stock"
+
+        rows.append(
+            {
+                "hash_id": raw.hash_id,
+                "published_at": raw.published_at,
+                "title": enforce_compliance_text(raw.title[:60]),
+                "content": enforce_compliance_text(content),
+                "tw_impact": "本則為高峰限流期間之即時客觀快訊摘要，提供相關台股族群與市場動態參考。",
+                "importance": importance,
+                "sentiment": "neutral",
+                "tags": tags[:6],
+                "category": final_category,
+                "source_name": raw.source_name,
+                "source_url": raw.source_url,
+                "slug": None,
+            }
+        )
+    return rows
 
 
 def main() -> int:
@@ -563,6 +633,13 @@ def main() -> int:
         balanced = select_balanced_candidates(
             all_candidates, existing_hashes=set(), limit=MAX_ITEMS_PER_RUN
         )
+        # 模擬 20 則去重標題估算最壞情況 Prompt 大小
+        mock_existing_titles = [f"既有快訊標題範例第{i}則：台股半導體與總經焦點整理" for i in range(1, EXISTING_TITLES_LIMIT + 1)]
+        sys_p, usr_p = build_batch_prompt(balanced, mock_existing_titles)
+        total_chars = len(sys_p) + len(usr_p)
+        est_tokens = int(total_chars * 0.65)
+        api_calls = 1 if balanced else 0
+
         print("\n=== [DRY-RUN] fetch_news.py 四大情報層各來源抓取與預過濾統計 ===")
         print(f"{'情報層':<10} | {'來源名稱':<16} | {'原始抓取':>6} | {'預過濾保留':>8} | 狀態")
         print("-" * 64)
@@ -573,6 +650,12 @@ def main() -> int:
         print("-" * 64)
         print(
             f"合計預過濾候選：{len(all_candidates)} 則 -> 來源輪流配額平衡後選出：{len(balanced)} 則（上限 {MAX_ITEMS_PER_RUN} 則）"
+        )
+        print(
+            f"【TPM 煞車實測】單次 Batch Prompt 字元數：{total_chars} 字元（預估 ~{est_tokens} Tokens；上限目標 12,000 字元）"
+        )
+        print(
+            f"【RPM 控制實測】本次預計呼叫 Gemini API 次數：{api_calls} 次 | 模型鏈：{NEWS_MODEL_CHAIN}"
         )
         for idx, item in enumerate(balanced, start=1):
             print(
@@ -592,13 +675,21 @@ def main() -> int:
         logger.info("無未處理的新快訊，結束執行（0 次 Gemini 呼叫）。")
         return 0
 
-    logger.info(
-        "輪流配額選出 %d 則未處理新快訊（附帶過去 4 小時 %d 則已發佈標題做跨來源去重），送交 %s 改寫...",
-        len(unprocessed),
-        len(recent_titles),
-        GEMINI_MODEL,
-    )
     rewritten_items = rewrite_batch_with_gemini(unprocessed, recent_titles)
+
+    if rewritten_items is None:
+        logger.warning("Gemini 模型鏈全數限流或失敗，啟動繁體中文規則降級寫入備援...")
+        fallback_rows = build_rule_based_fallback_rows(unprocessed)
+        if not fallback_rows:
+            logger.warning("降級備援無可寫入之繁體中文條目，結束本次執行。")
+            return 0
+        supabase.table("flash_news").upsert(
+            fallback_rows,
+            on_conflict="hash_id",
+            ignore_duplicates=True,
+        ).execute()
+        logger.info("已透過繁體中文規則降級寫入 %d 則快訊至 flash_news。", len(fallback_rows))
+        return 0
 
     today_str = now_tw().strftime("%Y-%m-%d")
     rows_to_insert: list[dict[str, Any]] = []

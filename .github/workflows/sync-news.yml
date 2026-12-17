@@ -2,12 +2,14 @@ name: Sync Flash News (台美即時快訊與 Gemini 改寫)
 
 on:
   schedule:
-    # 台美盤中活躍期（台灣時間 08:00~14:50 與 20:00~05:50，週一至五，每 10 分鐘）
-    - cron: "*/10 0-6,12-21 * * 1-5"
-    # 平日離峰時段（台灣時間 15:00~19:00 與 06:00~07:00，每小時一次）
-    - cron: "0 7-11,22-23 * * 1-5"
-    # 週末全天（抓取假日重訊與突發國際新聞，每 2 小時一次）
-    - cron: "0 */2 * * 0,6"
+    # 台股盤前至盤後（台灣時間 08:00~14:55，週一至五，每 5 分鐘高頻同步）
+    - cron: "*/5 0-6 * * 1-5"
+    # 美股盤前至夜盤（台灣時間 20:00~05:55，週一晚至週六清晨，每 5 分鐘高頻同步）
+    - cron: "*/5 12-21 * * 1-5"
+    # 平日離峰（台灣時間 15:00~19:30 與 06:00~07:30，每 30 分鐘一次）
+    - cron: "*/30 7-11,22-23 * * 1-5"
+    # 週末（週六日，每小時一次）
+    - cron: "0 * * * 0,6"
   workflow_dispatch:
 
 permissions:
@@ -19,7 +21,7 @@ concurrency:
 
 jobs:
   sync-news:
-    name: Fetch RSS/MOPS & Batch Rewrite with Gemini
+    name: Fetch 4-Layer Sources & Single-Batch Rewrite with Gemini
     runs-on: ubuntu-latest
     timeout-minutes: 10
 

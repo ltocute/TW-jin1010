@@ -31,17 +31,17 @@ import requests
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from config import (
+    CALENDAR_MODEL_CHAIN,
     COMPLIANCE_SYSTEM_RULE,
     DEFAULT_HEADERS,
-    GEMINI_MODEL,
     TW_BLUE_CHIP_CODES,
     TW_TZ,
     US_TECH_CORE_FALLBACK,
     US_TECH_WATCHLIST,
+    call_gemini_with_fallback,
     configure_logging,
     enforce_compliance_text,
     fetch_tw_mops_announcements,
-    get_gemini_client,
     get_supabase_client,
     now_tw,
     parse_roc_datetime,
@@ -275,10 +275,7 @@ def fetch_ff_calendar_raw() -> list[dict[str, Any]]:
 
 
 def enrich_ff_events_with_gemini(items: list[dict[str, Any]]) -> dict[str, Any]:
-    from google.genai import types
-
     BatchCalendarResponse, _ = _build_calendar_schemas()
-    client = get_gemini_client()
     system_prompt = f"""你是台灣專業總經與美台日股市分析編輯，負責將美國與日本央行財經日曆事件翻譯為台灣投資人慣用的繁體中文財經術語，並提供客觀的台股連動解讀。
 
 {COMPLIANCE_SYSTEM_RULE}
@@ -292,21 +289,19 @@ def enrich_ff_events_with_gemini(items: list[dict[str, Any]]) -> dict[str, Any]:
 """
     user_prompt = (
         f"請批次處理以下 {len(items)} 筆財經日曆事件：\n"
-        + json.dumps(items, ensure_ascii=False)
+        + json.dumps(items, ensure_ascii=False, separators=(",", ":"))
     )
 
-    response = client.models.generate_content(
-        model=GEMINI_MODEL,
-        contents=user_prompt,
-        config=types.GenerateContentConfig(
-            system_instruction=system_prompt,
-            response_mime_type="application/json",
-            response_schema=BatchCalendarResponse,
-            temperature=0.15,
-        ),
+    parsed = call_gemini_with_fallback(
+        prompt=user_prompt,
+        schema=BatchCalendarResponse,
+        model_chain=CALENDAR_MODEL_CHAIN,
+        system_instruction=system_prompt,
+        temperature=0.15,
+        logger=logger,
     )
-
-    parsed = BatchCalendarResponse.model_validate_json(response.text)
+    if parsed is None:
+        return {}
     return {ev.event_key: ev for ev in parsed.events}
 
 
@@ -341,9 +336,9 @@ def build_ff_event_rows(
     enriched_map: dict[str, Any] = {}
     if need_gemini:
         logger.info(
-            "ForexFactory 日曆共有 %d 筆新事件或剛公佈數值，批次送交 %s 翻譯與解讀...",
+            "ForexFactory 日曆共有 %d 筆新事件或剛公佈數值，單次 Batch 送交 %s 翻譯與解讀...",
             len(need_gemini),
-            GEMINI_MODEL,
+            CALENDAR_MODEL_CHAIN,
         )
         enriched_map = enrich_ff_events_with_gemini(need_gemini)
     else:
@@ -573,10 +568,7 @@ def extract_track_a_with_gemini(
     if not announcements:
         return {}
 
-    from google.genai import types
-
     _, BatchTwConferenceResponse = _build_calendar_schemas()
-    client = get_gemini_client()
     today_ymd = now_tw().strftime("%Y-%m-%d")
 
     system_prompt = f"""你是台灣股市研究編輯，負責從上市櫃公司「法人說明會／業績發表會」公告內文，精準萃取出召開日期、時間與一句話市場觀察重點。
@@ -596,27 +588,25 @@ def extract_track_a_with_gemini(
             "code": ann["code"],
             "name": ann["name"],
             "market": ann["market"],
-            "subject": ann["subject"],
-            "description": ann["description"][:600],
+            "subject": ann["subject"][:100],
+            "description": ann["description"][:200],
         }
         for idx, ann in enumerate(announcements)
     ]
 
-    response = client.models.generate_content(
-        model=GEMINI_MODEL,
-        contents=(
+    parsed = call_gemini_with_fallback(
+        prompt=(
             f"請批次萃取以下 {len(payload)} 筆台股法說會公告的召開日期、時間與觀察重點：\n"
-            + json.dumps(payload, ensure_ascii=False)
+            + json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
         ),
-        config=types.GenerateContentConfig(
-            system_instruction=system_prompt,
-            response_mime_type="application/json",
-            response_schema=BatchTwConferenceResponse,
-            temperature=0.1,
-        ),
+        schema=BatchTwConferenceResponse,
+        model_chain=CALENDAR_MODEL_CHAIN,
+        system_instruction=system_prompt,
+        temperature=0.1,
+        logger=logger,
     )
-
-    parsed = BatchTwConferenceResponse.model_validate_json(response.text)
+    if parsed is None:
+        return {}
     return {item.index: item for item in parsed.conferences}
 
 
@@ -705,15 +695,14 @@ def build_tw_conference_rows(
 
     ai_extracted: dict[int, Any] = {}
     if track_a_raw and not dry_run:
-        try:
-            logger.info(
-                "台股法說會【軌道 A】將 %d 筆公告批次送交 %s 萃取日期與觀察重點...",
-                len(track_a_raw),
-                GEMINI_MODEL,
-            )
-            ai_extracted = extract_track_a_with_gemini(track_a_raw)
-        except Exception as exc:
-            logger.warning("Gemini 萃取法說會內文失敗，改用正則備援解析: %s", exc)
+        logger.info(
+            "台股法說會【軌道 A】將 %d 筆公告單次 Batch 送交 %s 萃取日期與觀察重點...",
+            len(track_a_raw),
+            CALENDAR_MODEL_CHAIN,
+        )
+        ai_extracted = extract_track_a_with_gemini(track_a_raw)
+        if not ai_extracted:
+            logger.warning("模型鏈未回傳法說會萃取結果，自動改用正則備援解析。")
 
     for idx, ann in enumerate(track_a_raw):
         code, name = ann["code"], ann["name"]

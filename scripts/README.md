@@ -1,6 +1,6 @@
 # 自動化資料管線 (`scripts/`)
 
-本目錄存放台股版金十數據 (TW-Jin10) 的 Python 3.11+ 資料抓取與 Gemini 2.5 Flash 批次改寫管線（供本機執行或 GitHub Actions 定時排程，嚴禁部署於 Vercel Serverless Function）。
+本目錄存放台股版金十數據 (TW-Jin10) 的 Python 3.11+ 資料抓取與 Gemini 分層模型鏈批次改寫管線（供本機執行或 GitHub Actions 定時排程，嚴禁部署於 Vercel Serverless Function）。
 
 ## 環境準備
 

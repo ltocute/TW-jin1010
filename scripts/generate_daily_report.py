@@ -7,7 +7,7 @@
 
 流程：
   1. 從 Supabase 撈取過去 16 小時內 importance >= 3 的 flash_news、最新 market_tickers 與當日重要 economic_events
-  2. 呼叫 Gemini 2.5 Flash (Pydantic Structured Outputs) 生成高資訊密度 GEO 長文（含 3~5 點 30 秒重點摘要與 Markdown 數據表格）
+  2. 呼叫 REPORT_MODEL_CHAIN（gemini-4-hydrogen -> gemini-3.8-flash）生成高資訊密度 GEO 長文
   3. 嚴格遵守台灣《證券投資信託及顧問法》合規護欄，upsert 寫入 daily_reports
 """
 
@@ -20,16 +20,15 @@ from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
-from google.genai import types
 from pydantic import BaseModel, Field
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from config import (
     COMPLIANCE_SYSTEM_RULE,
-    GEMINI_MODEL,
+    REPORT_MODEL_CHAIN,
+    call_gemini_with_fallback,
     configure_logging,
     enforce_compliance_text,
-    get_gemini_client,
     get_supabase_client,
     now_tw,
     slugify_ascii,
@@ -122,8 +121,7 @@ def fetch_report_context(supabase) -> dict[str, Any]:
 
 def generate_report_with_gemini(
     report_type: str, context: dict[str, Any]
-) -> DailyReportOutput:
-    client = get_gemini_client()
+) -> DailyReportOutput | None:
     today_ymd = context["today_ymd"]
     type_label = "台股盤前早報" if report_type == "pre_market" else "台股盤後覆盤"
 
@@ -143,21 +141,17 @@ def generate_report_with_gemini(
 
     user_prompt = (
         f"請依據以下從 Supabase 撈取的最新台美市場資料，撰寫今日（{today_ymd}）的《{type_label}》：\n"
-        + json.dumps(context, ensure_ascii=False)
+        + json.dumps(context, ensure_ascii=False, separators=(",", ":"))
     )
 
-    response = client.models.generate_content(
-        model=GEMINI_MODEL,
-        contents=user_prompt,
-        config=types.GenerateContentConfig(
-            system_instruction=system_prompt,
-            response_mime_type="application/json",
-            response_schema=DailyReportOutput,
-            temperature=0.3,
-        ),
+    return call_gemini_with_fallback(
+        prompt=user_prompt,
+        schema=DailyReportOutput,
+        model_chain=REPORT_MODEL_CHAIN,
+        system_instruction=system_prompt,
+        temperature=0.3,
+        logger=logger,
     )
-
-    return DailyReportOutput.model_validate_json(response.text)
 
 
 def main() -> int:
@@ -182,7 +176,7 @@ def main() -> int:
         len(context["market_tickers"]),
         len(context["important_flash_news"]),
         len(context["today_economic_events"]),
-        GEMINI_MODEL,
+        REPORT_MODEL_CHAIN,
     )
 
     if (
@@ -196,6 +190,9 @@ def main() -> int:
         return 1
 
     report = generate_report_with_gemini(args.report_type, context)
+    if report is None:
+        logger.error("REPORT_MODEL_CHAIN 全部模型皆限流或失敗，本次略過報告寫入。")
+        return 1
     today_ymd = context["today_ymd"]
     slug = slugify_ascii(
         report.slug,
