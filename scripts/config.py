@@ -25,8 +25,8 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 load_dotenv(REPO_ROOT / ".env.local", override=False)
 load_dotenv(REPO_ROOT / ".env", override=False)
 
-# 核心常數
-GEMINI_MODEL = "gemini-2.5-flash"
+# 核心常數（支援透過環境變數 GEMINI_MODEL 覆寫，預設使用 Google 最新免費推薦模型）
+GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
 HTTP_TIMEOUT = 10  # 秒
 TW_TZ = timezone(timedelta(hours=8))
 
