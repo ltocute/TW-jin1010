@@ -375,6 +375,14 @@ def _is_rate_limit_error(exc: Exception) -> bool:
     return "429" in msg or "RESOURCE_EXHAUSTED" in msg or "RATE_LIMIT" in msg
 
 
+def _is_transient_server_error(exc: Exception) -> bool:
+    code = getattr(exc, "code", None) or getattr(exc, "status_code", None)
+    if code in (500, 502, 503, 504):
+        return True
+    msg = str(exc).upper()
+    return "503" in msg or "UNAVAILABLE" in msg or "OVERLOADED" in msg
+
+
 def call_gemini_with_fallback(
     prompt: str,
     schema: Any,
@@ -433,6 +441,26 @@ def call_gemini_with_fallback(
                     if model_idx + 1 < len(model_chain):
                         log.warning(
                             "模型 %s 重試仍觸發 429，立即切換至下一個模型：%s",
+                            model_name,
+                            model_chain[model_idx + 1],
+                        )
+                    break
+
+                if _is_transient_server_error(exc):
+                    log.warning(
+                        "[Gemini 503 高負載] 模型=%s | 第 %d/2 次嘗試 | 錯誤類別=%s | 訊息=%s",
+                        model_name,
+                        attempt,
+                        err_type,
+                        str(exc)[:300],
+                    )
+                    if attempt == 1:
+                        log.warning("等待 8 秒後重試同一模型 %s...", model_name)
+                        time.sleep(8)
+                        continue
+                    if model_idx + 1 < len(model_chain):
+                        log.warning(
+                            "模型 %s 重試仍 503 高負載，切換至備援模型：%s",
                             model_name,
                             model_chain[model_idx + 1],
                         )
