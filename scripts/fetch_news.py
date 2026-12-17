@@ -162,6 +162,9 @@ def _build_news_schemas():
     class BatchNewsResponse(BaseModel):
         items: list[RewrittenNewsItem]
 
+    BatchNewsResponse.model_rebuild(
+        _types_namespace={"RewrittenNewsItem": RewrittenNewsItem}
+    )
     return BatchNewsResponse
 
 

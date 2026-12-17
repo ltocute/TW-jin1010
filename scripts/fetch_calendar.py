@@ -84,6 +84,12 @@ def _build_calendar_schemas():
     class BatchTwConferenceResponse(BaseModel):
         conferences: list[ExtractedTwConference]
 
+    BatchCalendarResponse.model_rebuild(
+        _types_namespace={"EnrichedCalendarEvent": EnrichedCalendarEvent}
+    )
+    BatchTwConferenceResponse.model_rebuild(
+        _types_namespace={"ExtractedTwConference": ExtractedTwConference}
+    )
     return BatchCalendarResponse, BatchTwConferenceResponse
 
 
