@@ -1,0 +1,70 @@
+import type { Metadata } from "next";
+import Script from "next/script";
+import { AdSlot } from "@/components/AdSlot";
+import { Footer } from "@/components/Footer";
+import { Navbar } from "@/components/Navbar";
+import { TopTickerBar } from "@/components/TopTickerBar";
+import { getMarketTickers } from "@/lib/queries";
+import { SITE_DESCRIPTION, SITE_NAME, SITE_URL } from "@/lib/site";
+import { isSupabaseConfigured } from "@/lib/supabase";
+import "./globals.css";
+
+const ADSENSE_CLIENT_ID = process.env.NEXT_PUBLIC_ADSENSE_CLIENT_ID?.trim() ?? "";
+const HAS_ADSENSE = /^ca-pub-\d{10,20}$/.test(ADSENSE_CLIENT_ID);
+
+const DEFAULT_TITLE = `${SITE_NAME}｜台美高度連動極速財經快訊與財經日曆`;
+
+export const metadata: Metadata = {
+  metadataBase: new URL(SITE_URL),
+  title: {
+    default: DEFAULT_TITLE,
+    template: `%s｜${SITE_NAME}`,
+  },
+  description: SITE_DESCRIPTION,
+  applicationName: SITE_NAME,
+  alternates: { canonical: "/" },
+  openGraph: {
+    type: "website",
+    locale: "zh_TW",
+    siteName: SITE_NAME,
+    url: "/",
+    title: DEFAULT_TITLE,
+    description: SITE_DESCRIPTION,
+  },
+  twitter: {
+    card: "summary_large_image",
+    title: DEFAULT_TITLE,
+    description: SITE_DESCRIPTION,
+  },
+  robots: { index: true, follow: true },
+};
+
+export default async function RootLayout({
+  children,
+}: Readonly<{
+  children: React.ReactNode;
+}>) {
+  const tickers = await getMarketTickers();
+
+  return (
+    <html lang="zh-Hant-TW">
+      <body className="flex min-h-screen flex-col bg-white text-[#0F172A]">
+        <Navbar isConfigured={isSupabaseConfigured} />
+        <TopTickerBar tickers={tickers} />
+        <main className="flex-1">{children}</main>
+        <Footer />
+        {/* 手機版底部可關閉錨定廣告預留位 (Zero CLS) */}
+        <AdSlot slotId="mobile-bottom-anchor" format="anchor" />
+        {HAS_ADSENSE ? (
+          <Script
+            id="google-adsense"
+            async
+            strategy="afterInteractive"
+            crossOrigin="anonymous"
+            src={`https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=${ADSENSE_CLIENT_ID}`}
+          />
+        ) : null}
+      </body>
+    </html>
+  );
+}

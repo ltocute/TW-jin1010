@@ -1,0 +1,64 @@
+name: Generate Daily Reports (盤前早報 / 盤後覆盤)
+
+on:
+  schedule:
+    # 台灣時間週一至五 08:10（UTC 00:10）-> 生成盤前早報 (pre_market)
+    - cron: "10 0 * * 1-5"
+    # 台灣時間週一至五 14:30（UTC 06:30）-> 生成盤後覆盤 (post_market)
+    - cron: "30 6 * * 1-5"
+  workflow_dispatch:
+    inputs:
+      report_type:
+        description: "選擇要手動生成的報告類型"
+        required: true
+        default: "pre_market"
+        type: choice
+        options:
+          - pre_market
+          - post_market
+
+permissions:
+  contents: read
+
+concurrency:
+  group: generate-reports-${{ github.event.schedule || inputs.report_type || 'manual' }}
+  cancel-in-progress: false
+
+jobs:
+  generate-report:
+    name: Generate Daily Market Report with Gemini
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11 with pip cache
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+          cache-dependency-path: "scripts/requirements.txt"
+
+      - name: Install Python dependencies
+        run: pip install -r scripts/requirements.txt
+
+      - name: Determine report type and generate report
+        env:
+          NEXT_PUBLIC_SUPABASE_URL: ${{ secrets.NEXT_PUBLIC_SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            REPORT_TYPE="${{ inputs.report_type }}"
+          elif [ "${{ github.event.schedule }}" = "10 0 * * 1-5" ]; then
+            REPORT_TYPE="pre_market"
+          elif [ "${{ github.event.schedule }}" = "30 6 * * 1-5" ]; then
+            REPORT_TYPE="post_market"
+          else
+            echo "未預期的觸發排程，預設使用 pre_market"
+            REPORT_TYPE="pre_market"
+          fi
+          echo "執行報告生成類型: $REPORT_TYPE"
+          python scripts/generate_daily_report.py --type "$REPORT_TYPE"

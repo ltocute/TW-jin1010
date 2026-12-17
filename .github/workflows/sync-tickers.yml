@@ -1,0 +1,44 @@
+name: Sync Market Tickers (台美連動指標)
+
+on:
+  schedule:
+    # 台股盤前至盤後（台灣時間 08:00~14:55，週一至五，每 5 分鐘）
+    - cron: "*/5 0-6 * * 1-5"
+    # 美股盤前至夜盤收盤（台灣時間 20:00~05:55，週一晚至週六清晨，每 5 分鐘）
+    - cron: "*/5 12-21 * * 1-5"
+    # 平日離峰時段（台灣時間 15:00~19:00 與 06:00~07:00，每小時更新一次）
+    - cron: "0 7-11,22-23 * * 1-5"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sync-tickers
+  cancel-in-progress: false
+
+jobs:
+  sync-tickers:
+    name: Fetch & Upsert Market Tickers
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11 with pip cache
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+          cache-dependency-path: "scripts/requirements.txt"
+
+      - name: Install Python dependencies
+        run: pip install -r scripts/requirements.txt
+
+      - name: Sync Taiwan-US market tickers to Supabase
+        env:
+          NEXT_PUBLIC_SUPABASE_URL: ${{ secrets.NEXT_PUBLIC_SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+        run: python scripts/fetch_tickers.py

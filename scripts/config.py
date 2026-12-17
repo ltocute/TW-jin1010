@@ -1,0 +1,375 @@
+"""
+台股版金十數據 (TW-Jin10) — 共用設定、Supabase / Gemini 初始化、民國年解析與防呆工具
+嚴格遵守 AGENTS.md 第 2 節（零成本限制）與第 6 節（台灣法規合規護欄）。
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+import re
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+
+import requests
+
+try:
+    from dotenv import load_dotenv
+except ImportError:  # pragma: no cover
+    def load_dotenv(*_args: Any, **_kwargs: Any) -> bool:
+        return False
+
+# 載入專案根目錄 .env.local 與 .env（系統環境變數 / GitHub Secrets 優先，不被覆蓋）
+REPO_ROOT = Path(__file__).resolve().parent.parent
+load_dotenv(REPO_ROOT / ".env.local", override=False)
+load_dotenv(REPO_ROOT / ".env", override=False)
+
+# 核心常數
+GEMINI_MODEL = "gemini-2.5-flash"
+HTTP_TIMEOUT = 10  # 秒
+TW_TZ = timezone(timedelta(hours=8))
+
+# 台灣官方免費公開重訊 OpenAPI 端點（上市 TWSE / 上櫃 TPEx）
+TWSE_MOPS_URL = "https://openapi.twse.com.tw/v1/opendata/t187ap04_L"
+TPEX_MOPS_URL = "https://www.tpex.org.tw/openapi/v1/mopsfin_t187ap04_O"
+
+# 30 檔台股高連動權值股與熱門指標股代號清單（供重要度加權與重訊／法說會過濾）
+TW_BLUE_CHIP_CODES: set[str] = {
+    "2330",  # 台積電
+    "2317",  # 鴻海
+    "2454",  # 聯發科
+    "2382",  # 廣達
+    "2308",  # 台達電
+    "3231",  # 緯創
+    "6669",  # 緯穎
+    "3008",  # 大立光
+    "2303",  # 聯電
+    "3711",  # 日月光投控
+    "2603",  # 長榮
+    "2609",  # 陽明
+    "2615",  # 萬海
+    "2881",  # 富邦金
+    "2882",  # 國泰金
+    "2891",  # 中信金
+    "2886",  # 兆豐金
+    "2412",  # 中華電
+    "3017",  # 奇鋐
+    "2357",  # 華碩
+    "2376",  # 技嘉
+    "2379",  # 瑞昱
+    "2345",  # 智邦
+    "3034",  # 聯詠
+    "3037",  # 欣興
+    "3661",  # 世芯-KY
+    "2408",  # 南亞科
+    "8299",  # 群聯（上櫃）
+    "5347",  # 世界先進（上櫃）
+    "6488",  # 環球晶（上櫃）
+}
+
+DEFAULT_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/131.0.0.0 Safari/537.36 TW-Jin10-Pipeline/1.0"
+    ),
+    "Accept-Language": "zh-TW,zh;q=0.9,en-US;q=0.8,en;q=0.7",
+}
+
+# 台灣《證券投資信託及顧問法》強制合規護欄（供所有 Gemini System Prompt 引用）
+COMPLIANCE_SYSTEM_RULE = """
+【台灣法規合規最高原則 — 絕對不可違反】
+1. 嚴禁出現任何投顧帶單、明示或暗示買賣建議的字眼，包括但不限於：
+   「建議買進」、「建議賣出」、「買進」、「賣出」、「目標價」、「抄底」、「必漲」、「穩賺」、「逢低布局」、「加碼」、「停損」、「獲利了結」。
+2. 僅能以客觀中立的財經記者口吻，描述「事實數據」、「歷史連動關係」、「供應鏈營收關聯」、「市場資金關注焦點」與「數據高於／低於市場預期」。
+3. 全文使用台灣繁體中文財經慣用語（如：台積電、輝達、聯準會、殖利率、重訊、外銷訂單、費半）。
+4. 提及台股上市公司時，盡量標準化標註完整名稱與代號，例如「台積電 (2330.TW)」、「鴻海 (2317.TW)」。
+""".strip()
+
+FORBIDDEN_ADVISORY_TERMS = [
+    "建議買進",
+    "建議賣出",
+    "目標價",
+    "抄底",
+    "必漲",
+    "穩賺",
+]
+
+
+def configure_logging(name: str) -> logging.Logger:
+    """設定統一格式之標準輸出日誌，並抑制第三方 HTTP 套件詳細日誌以防公開 Log 雜訊或標頭資訊外洩"""
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+        datefmt="%Y-%m-%d %H:%M:%S",
+    )
+    for noisy_logger in (
+        "httpx",
+        "httpcore",
+        "urllib3",
+        "google_genai",
+        "google.genai",
+    ):
+        logging.getLogger(noisy_logger).setLevel(logging.WARNING)
+    return logging.getLogger(name)
+
+
+def get_supabase_client() -> Any:
+    """使用 SUPABASE_SERVICE_ROLE_KEY 初始化具寫入權限的 Supabase Client"""
+    from supabase import create_client
+
+    url = (
+        os.environ.get("NEXT_PUBLIC_SUPABASE_URL")
+        or os.environ.get("SUPABASE_URL")
+        or ""
+    ).strip()
+    service_key = os.environ.get("SUPABASE_SERVICE_ROLE_KEY", "").strip()
+
+    if not url or not service_key:
+        raise RuntimeError(
+            "缺少 Supabase 環境變數，請確認已設定 NEXT_PUBLIC_SUPABASE_URL 與 SUPABASE_SERVICE_ROLE_KEY。"
+        )
+
+    return create_client(url, service_key)
+
+
+def get_gemini_client() -> Any:
+    """初始化新版 google-genai Client（搭配 GEMINI_MODEL = gemini-2.5-flash）"""
+    from google import genai
+
+    api_key = os.environ.get("GEMINI_API_KEY", "").strip()
+    if not api_key:
+        raise RuntimeError(
+            "缺少 GEMINI_API_KEY 環境變數，請於 .env.local 或 GitHub Secrets 設定。"
+        )
+    return genai.Client(api_key=api_key)
+
+
+def safe_http_get(
+    url: str,
+    *,
+    logger: logging.Logger,
+    timeout: int = HTTP_TIMEOUT,
+    params: dict[str, Any] | None = None,
+    headers: dict[str, str] | None = None,
+) -> requests.Response | None:
+    """
+    共用防呆 HTTP GET 請求：
+    - 強制設定 Timeout (預設 10 秒) 與標準 User-Agent Header
+    - 單一來源失敗時僅記錄 WARNING 並回傳 None，絕不中斷主流程
+    """
+    merged_headers = {**DEFAULT_HEADERS, **(headers or {})}
+    try:
+        response = requests.get(
+            url,
+            params=params,
+            headers=merged_headers,
+            timeout=timeout,
+        )
+        response.raise_for_status()
+        return response
+    except requests.RequestException as exc:
+        logger.warning("來源抓取失敗（略過不中斷） %s -> %s", url, exc)
+        return None
+
+
+def now_tw() -> datetime:
+    """取得目前台灣時間 (UTC+8)"""
+    return datetime.now(TW_TZ)
+
+
+def parse_roc_datetime(date_str: str, time_str: str = "000000") -> str:
+    """
+    安全解析民國年或西元年日期與時間，並轉為 UTC+8 (+08:00) ISO 字串：
+    - 相容 `1151217`、`115/12/17`、`115-12-17`、`20261217`、`2026/12/17`、`2026-12-17` 等格式
+    - 相容 `143000`、`14:30:00`、`14:30`、`93000` 等時間格式
+    - 解析失敗時安全回傳當前台北時間而不報錯
+    """
+    fallback = now_tw().isoformat(timespec="seconds")
+    raw_date = str(date_str or "").strip()
+    if not raw_date:
+        return fallback
+
+    year: int | None = None
+    month: int | None = None
+    day: int | None = None
+
+    # 1. 分隔符格式：115/12/17、115-12-17、2026/12/17、2026-12-17
+    sep_match = re.match(r"^(\d{2,4})[/\-.](\d{1,2})[/\-.](\d{1,2})$", raw_date)
+    if sep_match:
+        y, m, d = (
+            int(sep_match.group(1)),
+            int(sep_match.group(2)),
+            int(sep_match.group(3)),
+        )
+        year = y + 1911 if y < 1911 else y
+        month, day = m, d
+    else:
+        digits = re.sub(r"\D", "", raw_date)
+        if len(digits) == 8:
+            # 西元年 YYYYMMDD
+            year = int(digits[:4])
+            month = int(digits[4:6])
+            day = int(digits[6:8])
+        elif len(digits) == 7:
+            # 民國年 YYYMMDD (例如 1151217)
+            year = int(digits[:3]) + 1911
+            month = int(digits[3:5])
+            day = int(digits[5:7])
+        elif len(digits) == 6:
+            # 民國年 YYMMDD (例如 991217)
+            year = int(digits[:2]) + 1911
+            month = int(digits[2:4])
+            day = int(digits[4:6])
+
+    if year is None or month is None or day is None:
+        return fallback
+
+    # 解析時間（預設 00:00:00）
+    hour, minute, second = 0, 0, 0
+    raw_time = str(time_str or "").strip()
+    if raw_time:
+        t_sep = re.match(r"^(\d{1,2}):(\d{1,2})(?::(\d{1,2}))?$", raw_time)
+        if t_sep:
+            hour = int(t_sep.group(1))
+            minute = int(t_sep.group(2))
+            second = int(t_sep.group(3) or 0)
+        else:
+            t_digits = re.sub(r"\D", "", raw_time)
+            if len(t_digits) == 4:
+                hour, minute = int(t_digits[:2]), int(t_digits[2:4])
+            elif len(t_digits) in (5, 6):
+                padded = t_digits.zfill(6)
+                hour = int(padded[:2])
+                minute = int(padded[2:4])
+                second = int(padded[4:6])
+
+    try:
+        dt = datetime(year, month, day, hour, minute, second, tzinfo=TW_TZ)
+        return dt.isoformat(timespec="seconds")
+    except ValueError:
+        return fallback
+
+
+def _pick_first_field(record: dict[str, Any], keys: tuple[str, ...]) -> str:
+    for key in keys:
+        val = record.get(key)
+        if val is not None:
+            s = re.sub(r"\s+", " ", str(val)).strip()
+            if s:
+                return s
+    return ""
+
+
+def fetch_tw_mops_announcements(
+    logger: logging.Logger,
+) -> tuple[list[dict[str, str]], dict[str, int]]:
+    """
+    上市 (TWSE t187ap04_L) + 上櫃 (TPEx mopsfin_t187ap04_O) 重大訊息統一轉接器。
+    統一輸出格式：{code, name, subject, description, published_at, market, seq, raw_date}
+    任一端點失敗或單筆欄位缺失僅記錄 warning 不中斷主流程。
+    """
+    endpoints = [
+        ("TWSE", TWSE_MOPS_URL),
+        ("TPEx", TPEX_MOPS_URL),
+    ]
+    normalized: list[dict[str, str]] = []
+    counts = {"TWSE": 0, "TPEx": 0}
+
+    for market, url in endpoints:
+        resp = safe_http_get(url, logger=logger)
+        if resp is None:
+            continue
+
+        try:
+            records = resp.json()
+        except Exception as exc:
+            logger.warning("解析 %s OpenAPI JSON 失敗（略過）: %s", market, exc)
+            continue
+
+        if not isinstance(records, list):
+            logger.warning("%s OpenAPI 回傳非陣列格式（略過）。", market)
+            continue
+
+        skipped = 0
+        for raw_rec in records:
+            if not isinstance(raw_rec, dict):
+                skipped += 1
+                continue
+
+            # 清理官方 OpenAPI 偶發的欄位名稱尾端空白（例如 TWSE 的 "主旨 "）
+            rec = {str(k).strip(): v for k, v in raw_rec.items()}
+
+            code = _pick_first_field(
+                rec,
+                ("公司代號", "SecuritiesCompanyCode", "CompanyCode", "Code"),
+            )
+            name = _pick_first_field(
+                rec,
+                ("公司簡稱", "公司名稱", "CompanyName", "Name"),
+            )
+            subject = _pick_first_field(rec, ("主旨", "Subject", "Title"))
+            description = _pick_first_field(
+                rec, ("說明", "Description", "Content", "主旨", "Subject")
+            )
+            raw_date = _pick_first_field(
+                rec,
+                (
+                    "發言日期",
+                    "DateOfSpokesman",
+                    "Date",
+                    "出表日期",
+                    "ReportDate",
+                ),
+            )
+            raw_time = _pick_first_field(
+                rec, ("發言時間", "TimeOfSpokesman", "Time")
+            )
+            seq = _pick_first_field(rec, ("序號", "SeqNo", "Sequence"))
+
+            if not code or not subject:
+                skipped += 1
+                continue
+
+            normalized.append(
+                {
+                    "code": code,
+                    "name": name or code,
+                    "subject": subject,
+                    "description": description or subject,
+                    "published_at": parse_roc_datetime(raw_date, raw_time),
+                    "market": market,
+                    "seq": seq,
+                    "raw_date": raw_date,
+                }
+            )
+            counts[market] += 1
+
+        if skipped > 0:
+            logger.warning("%s OpenAPI 有 %d 筆紀錄缺少必要欄位已略過。", market, skipped)
+        logger.info("%s OpenAPI 重訊抓取完成：有效解析 %d 筆。", market, counts[market])
+
+    return normalized, counts
+
+
+def slugify_ascii(text: str, date_prefix: str, fallback_suffix: str) -> str:
+    """將文字清理為合法英文 SEO slug（格式：YYYY-MM-DD-short-keyword）"""
+    cleaned = re.sub(r"[^a-z0-9-]+", "-", text.lower()).strip("-")
+    cleaned = re.sub(r"-{2,}", "-", cleaned)
+    if not cleaned:
+        cleaned = f"flash-{fallback_suffix[:8]}"
+    if not re.match(r"^\d{4}-\d{2}-\d{2}-", cleaned):
+        cleaned = f"{date_prefix}-{cleaned}"
+    return cleaned[:90].rstrip("-")
+
+
+def enforce_compliance_text(text: str | None) -> str | None:
+    """額外防呆檢查：若模型意外輸出禁詞，替換為中性客觀用語"""
+    if not text:
+        return text
+    result = text
+    for term in FORBIDDEN_ADVISORY_TERMS:
+        if term in result:
+            result = result.replace(term, "市場關注")
+    return result

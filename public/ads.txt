@@ -1,0 +1,4 @@
+# ads.txt 範本（台股戰情 TW-Jin10）
+# 通過 Google AdSense 審核後，請將下一行開頭的「# 」移除，
+# 並把 pub-0000000000000000 替換為您的正式 Publisher ID（即 NEXT_PUBLIC_ADSENSE_CLIENT_ID 去掉 "ca-" 前綴）。
+# google.com, pub-0000000000000000, DIRECT, f08c47fec0942fa0
