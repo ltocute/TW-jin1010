@@ -57,8 +57,9 @@ from config import (
 
 logger = configure_logging("fetch_news")
 
-# 硬性 TPM 煞車與防舊聞／去重參數
-MAX_ITEMS_PER_RUN = 15
+# 硬性 TPM 煞車與每 5 分鐘精選上傳 1 則參數
+MAX_CANDIDATES_FOR_AI = 6
+MAX_UPLOAD_PER_RUN = 1
 MAX_SUMMARY_CHARS = 120
 MAX_NEWS_AGE_HOURS = 8
 EXISTING_TITLES_HOURS = 12
@@ -457,7 +458,7 @@ def select_balanced_candidates(
     *,
     existing_hashes: set[str],
     existing_titles: list[str] | None = None,
-    limit: int = MAX_ITEMS_PER_RUN,
+    limit: int = MAX_CANDIDATES_FOR_AI,
 ) -> list[RawNewsItem]:
     """
     依 hash_id + 標題相似度去重後，按來源分桶並以「輪流取樣 (Round-Robin)」選出最多 limit 則，
@@ -683,28 +684,23 @@ def main() -> int:
 
     if args.dry_run:
         balanced = select_balanced_candidates(
-            all_candidates, existing_hashes=set(), limit=MAX_ITEMS_PER_RUN
+            all_candidates, existing_hashes=set(), limit=MAX_CANDIDATES_FOR_AI
         )
-        # 模擬 20 則去重標題估算最壞情況 Prompt 大小
-        mock_existing_titles = [f"既有快訊標題範例第{i}則：台股半導體與總經焦點整理" for i in range(1, EXISTING_TITLES_LIMIT + 1)]
+        mock_existing_titles = [
+            f"既有快訊標題範例第{i}則：台股半導體與總經焦點整理"
+            for i in range(1, EXISTING_TITLES_LIMIT + 1)
+        ]
         sys_p, usr_p = build_batch_prompt(balanced, mock_existing_titles)
         total_chars = len(sys_p) + len(usr_p)
         est_tokens = int(total_chars * 0.65)
         api_calls = 1 if balanced else 0
 
-        print("\n=== [DRY-RUN] fetch_news.py 四大情報層各來源抓取與預過濾統計 ===")
-        print(f"{'情報層':<10} | {'來源名稱':<16} | {'原始抓取':>6} | {'預過濾保留':>8} | 狀態")
-        print("-" * 64)
-        for st in all_stats:
-            print(
-                f"{st.layer:<10} | {st.name:<16} | {st.raw_count:>6} | {st.kept_count:>8} | {st.status}"
-            )
-        print("-" * 64)
+        print("\n=== [DRY-RUN] fetch_news.py 5分鐘精選1則模式統計 ===")
         print(
-            f"合計預過濾候選：{len(all_candidates)} 則 -> 來源輪流配額平衡後選出：{len(balanced)} 則（上限 {MAX_ITEMS_PER_RUN} 則）"
+            f"合計預過濾候選：{len(all_candidates)} 則 -> 送交 AI 評選候選池：{len(balanced)} 則 -> 嚴格精選上傳上限：{MAX_UPLOAD_PER_RUN} 則"
         )
         print(
-            f"【TPM 煞車實測】單次 Batch Prompt 字元數：{total_chars} 字元（預估 ~{est_tokens} Tokens；上限目標 12,000 字元）"
+            f"【TPM 煞車實測】單次 Batch Prompt 字元數：{total_chars} 字元（預估 ~{est_tokens} Tokens）"
         )
         print(
             f"【RPM 控制實測】本次預計呼叫 Gemini API 次數：{api_calls} 次 | 模型鏈：{NEWS_MODEL_CHAIN}"
@@ -723,7 +719,7 @@ def main() -> int:
         all_candidates,
         existing_hashes=existing_hashes,
         existing_titles=recent_titles,
-        limit=MAX_ITEMS_PER_RUN,
+        limit=MAX_CANDIDATES_FOR_AI,
     )
 
     if not unprocessed:
@@ -733,8 +729,8 @@ def main() -> int:
     rewritten_items = rewrite_batch_with_gemini(unprocessed, recent_titles)
 
     if rewritten_items is None:
-        logger.warning("Gemini 模型鏈全數限流或失敗，啟動繁體中文規則降級寫入備援...")
-        fallback_rows = build_rule_based_fallback_rows(unprocessed)
+        logger.warning("Gemini 模型鏈全數限流或失敗，啟動繁體中文規則降級寫入備援（最多 1 則）...")
+        fallback_rows = build_rule_based_fallback_rows(unprocessed)[:MAX_UPLOAD_PER_RUN]
         if not fallback_rows:
             logger.warning("降級備援無可寫入之繁體中文條目，結束本次執行。")
             return 0
@@ -822,6 +818,13 @@ def main() -> int:
     if not rows_to_insert:
         logger.info("經 Gemini 跨來源去重後無新事件需寫入（略過重複=%d）。", skipped_dupes)
         return 0
+
+    # 依「重要度高優先 + 最新發佈時間」排序，每次 5 分鐘排程嚴格只精選上傳 1 則
+    rows_to_insert.sort(
+        key=lambda r: (int(r.get("importance", 0)), str(r.get("published_at", ""))),
+        reverse=True,
+    )
+    rows_to_insert = rows_to_insert[:MAX_UPLOAD_PER_RUN]
 
     try:
         supabase.table("flash_news").upsert(
