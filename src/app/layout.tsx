@@ -9,6 +9,8 @@ import { SITE_DESCRIPTION, SITE_NAME, SITE_URL } from "@/lib/site";
 import { isSupabaseConfigured } from "@/lib/supabase";
 import "./globals.css";
 
+export const revalidate = 60;
+
 const ADSENSE_CLIENT_ID = process.env.NEXT_PUBLIC_ADSENSE_CLIENT_ID?.trim() ?? "";
 const HAS_ADSENSE = /^ca-pub-\d{10,20}$/.test(ADSENSE_CLIENT_ID);
 

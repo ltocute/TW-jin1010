@@ -1,7 +1,8 @@
 "use client";
 
-import { Fragment, useMemo, useState } from "react";
+import { Fragment, useCallback, useEffect, useMemo, useState, useTransition } from "react";
 import Link from "next/link";
+import { useRouter } from "next/navigation";
 import {
   AlertCircle,
   ArrowUpRight,
@@ -10,6 +11,9 @@ import {
   FileText,
   Flame,
   Hash,
+  Pause,
+  Play,
+  RefreshCw,
   Search,
   Sparkles,
   Star,
@@ -89,11 +93,41 @@ export function HomeTerminal({
   todayKey,
   isConfigured,
 }: HomeTerminalProps) {
+  const router = useRouter();
+  const [isRefreshing, startRefreshTransition] = useTransition();
+  const [autoSync, setAutoSync] = useState(true);
+  const [countdown, setCountdown] = useState(60);
+
   const [selectedCategory, setSelectedCategory] =
     useState<CategoryFilter>("all");
   const [onlyImportant, setOnlyImportant] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [activeTag, setActiveTag] = useState<string | null>(null);
+
+  const triggerRefresh = useCallback(() => {
+    setCountdown(60);
+    startRefreshTransition(() => {
+      router.refresh();
+    });
+  }, [router]);
+
+  // 僅在分頁可見且開啟自動同步時，每 60 秒背景呼叫 router.refresh() 同步最新指標、快訊與日曆
+  useEffect(() => {
+    if (!autoSync) return;
+    const timer = window.setInterval(() => {
+      if (document.visibilityState !== "visible") return;
+      setCountdown((prev) => {
+        if (prev <= 1) {
+          startRefreshTransition(() => {
+            router.refresh();
+          });
+          return 60;
+        }
+        return prev - 1;
+      });
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [autoSync, router]);
 
   // 統計熱門連動標籤（依出現次數排序，取前 12 個）
   const popularTags = useMemo(() => {
@@ -283,15 +317,49 @@ export function HomeTerminal({
             </div>
           </div>
 
-          {/* 時間軸狀態列 */}
-          <div className="mt-4 flex items-center justify-between px-1">
-            <div className="flex items-center gap-2">
+          {/* 時間軸狀態列（含 60 秒前端自動同步倒數與手動刷新） */}
+          <div className="mt-4 flex flex-wrap items-center justify-between gap-2 px-1">
+            <div className="flex flex-wrap items-center gap-2">
               <span className="inline-flex items-center gap-1.5 rounded-md bg-[#0F172A] px-2.5 py-1 font-mono text-xs font-bold text-white">
                 {latestDateLabel}
               </span>
               <span className="text-xs text-slate-500">
-                台灣時間 (UTC+8) ISR 60 秒即時同步
+                台灣時間 (UTC+8)
               </span>
+              <div className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2 py-0.5 text-[11px] text-slate-600">
+                <button
+                  type="button"
+                  onClick={triggerRefresh}
+                  disabled={isRefreshing}
+                  title="立即同步最新快訊與指標"
+                  className="inline-flex items-center gap-1 font-semibold text-[#0F172A] hover:text-[#DC2626] disabled:opacity-60"
+                >
+                  <RefreshCw
+                    className={`h-3 w-3 ${isRefreshing ? "animate-spin text-[#DC2626]" : ""}`}
+                  />
+                  <span>
+                    {isRefreshing
+                      ? "同步中..."
+                      : autoSync
+                        ? `${countdown}s 自動同步`
+                        : "已暫停同步"}
+                  </span>
+                </button>
+                <span className="text-slate-300">|</span>
+                <button
+                  type="button"
+                  onClick={() => setAutoSync((prev) => !prev)}
+                  aria-label={autoSync ? "暫停自動同步" : "恢復自動同步"}
+                  title={autoSync ? "暫停 60 秒自動同步" : "恢復 60 秒自動同步"}
+                  className="inline-flex items-center text-slate-500 hover:text-[#0F172A]"
+                >
+                  {autoSync ? (
+                    <Pause className="h-3 w-3" />
+                  ) : (
+                    <Play className="h-3 w-3" />
+                  )}
+                </button>
+              </div>
             </div>
             <span className="text-xs font-medium text-slate-500">
               共顯示{" "}
