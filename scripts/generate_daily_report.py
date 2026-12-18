@@ -34,6 +34,7 @@ from config import (
     get_supabase_client,
     now_tw,
     slugify_ascii,
+    warm_vercel_cache,
 )
 
 logger = configure_logging("generate_daily_report")
@@ -255,6 +256,7 @@ def main() -> int:
         row["title"],
         slug,
     )
+    warm_vercel_cache(logger, paths=("/",))
     return 0
 
 

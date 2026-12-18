@@ -909,3 +909,30 @@ def enforce_compliance_text(text: str | None) -> str | None:
         if term in result:
             result = result.replace(term, "市場關注")
     return result
+
+
+def warm_vercel_cache(logger: logging.Logger, paths: tuple[str, ...] = ("/",)) -> None:
+    """
+    寫入 Supabase 後主動對 Vercel 正式站發送兩次輕量 GET（間隔 3 秒）：
+    第 1 次觸發 ISR Stale-While-Revalidate 背景重建，第 2 次確認邊緣節點已暖機為最新 HTML，
+    讓網頁前端在每次排程結束後立刻看到最新新聞與綜合報告。
+    """
+    site_url = (
+        os.environ.get("NEXT_PUBLIC_SITE_URL") or "https://tw-jin1010.vercel.app"
+    ).strip().rstrip("/")
+    if not site_url.startswith("http"):
+        return
+
+    for path in paths:
+        url = f"{site_url}{path}"
+        resp1 = safe_http_get(url, logger=logger, timeout=10)
+        if resp1 is None:
+            continue
+        cache1 = resp1.headers.get("x-vercel-cache", "")
+        if cache1 in ("STALE", "MISS"):
+            time.sleep(3)
+            resp2 = safe_http_get(url, logger=logger, timeout=10)
+            cache2 = resp2.headers.get("x-vercel-cache", "") if resp2 is not None else "err"
+            logger.info("已自動刷新 Vercel 前端快取 %s (%s -> %s)", path, cache1, cache2)
+        else:
+            logger.info("已檢查 Vercel 前端快取 %s (%s)", path, cache1 or "OK")

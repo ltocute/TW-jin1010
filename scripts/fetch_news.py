@@ -53,6 +53,7 @@ from config import (
     parse_roc_datetime,
     safe_http_get,
     slugify_ascii,
+    warm_vercel_cache,
 )
 
 logger = configure_logging("fetch_news")
@@ -742,6 +743,7 @@ def main() -> int:
             ignore_duplicates=True,
         ).execute()
         logger.info("已透過繁體中文規則降級寫入 %d 則快訊至 flash_news。", len(fallback_rows))
+        warm_vercel_cache(logger, paths=("/",))
         return 0
 
     today_str = now_tw().strftime("%Y-%m-%d")
@@ -858,6 +860,8 @@ def main() -> int:
         skipped_dupes,
         sum(1 for r in rows_to_insert if r["importance"] >= 4),
     )
+    if written_count > 0:
+        warm_vercel_cache(logger, paths=("/",))
     return 0
 
 
