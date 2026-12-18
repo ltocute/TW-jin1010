@@ -83,9 +83,23 @@ function resolveDispatchTargets(scheduledTimeMs: number): DispatchTarget[] {
   return targets;
 }
 
+function sanitizeToken(raw?: string): string {
+  if (!raw) return "";
+  return raw
+    .trim()
+    .replace(/^Bearer\s+/i, "")
+    .replace(/[\r\n\t ]+/g, "");
+}
+
+function isValidHeaderToken(token: string): boolean {
+  // 僅允許標準可見 ASCII 字元，避免非 ASCII 或換行導致 HTTP 400
+  return token.length >= 20 && /^[\x21-\x7E]+$/.test(token);
+}
+
 async function dispatchWorkflow(
   env: WorkerEnv,
-  target: DispatchTarget
+  target: DispatchTarget,
+  cleanToken: string
 ): Promise<{ workflow: string; reason: string; ok: boolean; status: number }> {
   const url = `https://api.github.com/repos/${env.GITHUB_OWNER}/${env.GITHUB_REPO}/actions/workflows/${target.workflow}/dispatches`;
   const payload: { ref: string; inputs?: Record<string, string> } = {
@@ -98,7 +112,7 @@ async function dispatchWorkflow(
   const response = await fetch(url, {
     method: "POST",
     headers: {
-      Authorization: `Bearer ${env.GITHUB_TOKEN}`,
+      Authorization: `Bearer ${cleanToken}`,
       Accept: "application/vnd.github+json",
       "X-GitHub-Api-Version": "2022-11-28",
       "User-Agent": "tw-jin10-cron-dispatcher/1.0",
@@ -142,12 +156,16 @@ const worker: ExportedHandler<WorkerEnv> = {
   async fetch(request, env): Promise<Response> {
     const url = new URL(request.url);
     if (url.pathname === "/" || url.pathname === "/health") {
+      const cleanToken = sanitizeToken(env.GITHUB_TOKEN);
       return Response.json({
         status: "ok",
         service: "tw-jin10-cron-dispatcher",
         repo: `${env.GITHUB_OWNER}/${env.GITHUB_REPO}`,
         ref: env.GITHUB_REF,
-        tokenConfigured: Boolean(env.GITHUB_TOKEN),
+        tokenConfigured: Boolean(cleanToken),
+        tokenFormatValid: isValidHeaderToken(cleanToken),
+        tokenPrefixOk:
+          cleanToken.startsWith("github_pat_") || cleanToken.startsWith("ghp_"),
         schedule: "*/5 * * * * (Plan A: News 10m peak / 30m off-peak / 60m weekend)",
       });
     }
@@ -155,12 +173,25 @@ const worker: ExportedHandler<WorkerEnv> = {
   },
 
   async scheduled(controller, env, ctx): Promise<void> {
-    if (!env.GITHUB_TOKEN) {
+    const cleanToken = sanitizeToken(env.GITHUB_TOKEN);
+    if (!cleanToken) {
       console.error(
         JSON.stringify({
           level: "error",
           event: "missing_github_token",
           message: "請於 Cloudflare Worker Secrets 設定 GITHUB_TOKEN (Actions: Read and write)",
+        })
+      );
+      return;
+    }
+
+    if (!isValidHeaderToken(cleanToken)) {
+      console.error(
+        JSON.stringify({
+          level: "error",
+          event: "invalid_github_token_format",
+          tokenLength: cleanToken.length,
+          message: "GITHUB_TOKEN 包含非 ASCII 字元或長度異常，請重新貼上 GitHub Fine-grained PAT (github_pat_...)",
         })
       );
       return;
@@ -180,7 +211,7 @@ const worker: ExportedHandler<WorkerEnv> = {
 
     const runPromise = (async () => {
       const results = await Promise.all(
-        targets.map((target) => dispatchWorkflow(env, target))
+        targets.map((target) => dispatchWorkflow(env, target, cleanToken))
       );
       console.log(
         JSON.stringify({
