@@ -119,9 +119,28 @@ export default async function StockAggregatePage({ params }: StockPageProps) {
     },
   };
 
+  const breadcrumbJsonLd = {
+    "@context": "https://schema.org",
+    "@type": "BreadcrumbList",
+    itemListElement: [
+      {
+        "@type": "ListItem",
+        position: 1,
+        name: "首頁",
+        item: absoluteUrl("/"),
+      },
+      {
+        "@type": "ListItem",
+        position: 2,
+        name: `${displayName} 連動新聞`,
+        item: absoluteUrl(`/stock/${cleanCode}`),
+      },
+    ],
+  };
+
   return (
     <>
-      <JsonLd data={collectionJsonLd} />
+      <JsonLd data={[collectionJsonLd, breadcrumbJsonLd]} />
       <div className="mx-auto max-w-7xl px-3 py-6 sm:px-6">
         <nav aria-label="麵包屑導覽" className="mb-4">
           <Link

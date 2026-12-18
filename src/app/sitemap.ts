@@ -3,7 +3,8 @@ import { getDailyReports, getFlashNews } from "@/lib/queries";
 import { absoluteUrl } from "@/lib/site";
 import { isTaiwanStockCode, POPULAR_STOCK_CODES, TAIWAN_STOCK_MAP } from "@/lib/stocks";
 
-export const revalidate = 3600;
+// 每 15 分鐘重新生成 Sitemap，加速 Google 與 AI 搜尋爬蟲收錄最新重點新聞與 6H 綜合報告
+export const revalidate = 900;
 
 export default async function sitemap(): Promise<MetadataRoute.Sitemap> {
   const now = new Date();

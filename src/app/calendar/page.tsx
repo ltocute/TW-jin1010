@@ -6,7 +6,7 @@ import {
   isInCurrentTaiwanWeek,
 } from "@/lib/formatters";
 import { getEconomicEvents } from "@/lib/queries";
-import { absoluteUrl } from "@/lib/site";
+import { absoluteUrl, PUBLISHER_JSON_LD } from "@/lib/site";
 import { isSupabaseConfigured } from "@/lib/supabase";
 
 export const revalidate = 60;
@@ -62,9 +62,39 @@ export default async function CalendarPage() {
     },
   }));
 
+  const datasetJsonLd = {
+    "@context": "https://schema.org",
+    "@type": "Dataset",
+    name: PAGE_TITLE,
+    description: PAGE_DESCRIPTION,
+    url: absoluteUrl("/calendar"),
+    inLanguage: "zh-TW",
+    creator: PUBLISHER_JSON_LD,
+    variableMeasured: ["前值", "預期值", "公佈值", "美股季度 Non-GAAP EPS", "央行利率決議"],
+  };
+
+  const breadcrumbJsonLd = {
+    "@context": "https://schema.org",
+    "@type": "BreadcrumbList",
+    itemListElement: [
+      {
+        "@type": "ListItem",
+        position: 1,
+        name: "首頁",
+        item: absoluteUrl("/"),
+      },
+      {
+        "@type": "ListItem",
+        position: 2,
+        name: "台美日財經日曆",
+        item: absoluteUrl("/calendar"),
+      },
+    ],
+  };
+
   return (
     <>
-      {eventsJsonLd.length > 0 ? <JsonLd data={eventsJsonLd} /> : null}
+      <JsonLd data={[datasetJsonLd, breadcrumbJsonLd, ...eventsJsonLd]} />
       <CalendarBoard
         events={events}
         isConfigured={isSupabaseConfigured}

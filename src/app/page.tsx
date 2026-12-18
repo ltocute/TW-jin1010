@@ -30,10 +30,20 @@ export default async function HomePage() {
     "@context": "https://schema.org",
     "@type": "WebSite",
     name: SITE_NAME,
+    alternateName: "TW-Jin10 台股版金十數據",
     url: absoluteUrl("/"),
     description: SITE_DESCRIPTION,
     inLanguage: "zh-TW",
-    publisher: PUBLISHER_JSON_LD,
+    publisher: {
+      ...PUBLISHER_JSON_LD,
+      knowsAbout: [
+        "台灣股市",
+        "台美半導體供應鏈",
+        "AI 伺服器產業鏈",
+        "美國聯準會利率與 CPI",
+        "美股關鍵科技股財報",
+      ],
+    },
   };
 
   // 僅使用畫面上可見的快訊欄位（標題、本文、發佈時間、獨立頁網址）

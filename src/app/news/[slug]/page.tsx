@@ -135,9 +135,14 @@ export default async function NewsDetailPage({ params }: NewsDetailPageProps) {
     inLanguage: "zh-TW",
     url: pageUrl,
     mainEntityOfPage: pageUrl,
+    image: [absoluteUrl("/opengraph-image")],
     keywords: news.tags.join(", "),
     publisher: PUBLISHER_JSON_LD,
     author: PUBLISHER_JSON_LD,
+    speakable: {
+      "@type": "SpeakableSpecification",
+      cssSelector: ["h1", "article p"],
+    },
     ...(stockCodes.length > 0
       ? {
           about: stockCodes.map((code) => ({
@@ -150,9 +155,28 @@ export default async function NewsDetailPage({ params }: NewsDetailPageProps) {
       : {}),
   };
 
+  const breadcrumbJsonLd = {
+    "@context": "https://schema.org",
+    "@type": "BreadcrumbList",
+    itemListElement: [
+      {
+        "@type": "ListItem",
+        position: 1,
+        name: "首頁",
+        item: absoluteUrl("/"),
+      },
+      {
+        "@type": "ListItem",
+        position: 2,
+        name: news.title,
+        item: pageUrl,
+      },
+    ],
+  };
+
   return (
     <>
-      <JsonLd data={newsArticleJsonLd} />
+      <JsonLd data={[newsArticleJsonLd, breadcrumbJsonLd]} />
       <div className="mx-auto max-w-7xl px-3 py-6 sm:px-6">
         <nav aria-label="麵包屑導覽" className="mb-4">
           <Link
