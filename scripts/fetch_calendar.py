@@ -839,7 +839,14 @@ def fetch_yfinance_earnings_fallback() -> dict[str, dict[str, Any]]:
                 continue
 
             eps_avg = cal.get("Earnings Average")
-            forecast_val = f"${float(eps_avg):.2f}" if eps_avg is not None else None
+            # 關鍵防呆：若財報日已過（<= 今日），Yahoo Finance 的 Earnings Average 通常已捲動至「下一季」預估，
+            # 不可用來覆蓋本季預期（例如 MU 12/17 公佈後 yfinance 會回傳下季 $42.25 而非本季 $38.22）
+            ev_date_obj = date.fromisoformat(us_date_ymd)
+            forecast_val = (
+                f"${float(eps_avg):.2f}"
+                if (eps_avg is not None and ev_date_obj > now_tw().date())
+                else None
+            )
             event_key = make_us_earnings_event_key(sym, us_date_ymd)
 
             rows_by_key[event_key] = {
@@ -1286,12 +1293,18 @@ def main() -> int:
         for row in earnings_rows:
             prev_db = existing_earn_map.get(row["event_key"])
             if prev_db:
-                if not row.get("previous_val") and prev_db.get("previous_val"):
-                    row["previous_val"] = prev_db["previous_val"]
-                if not row.get("forecast_val") and prev_db.get("forecast_val"):
+                # 若該場財報已經有公佈值 (actual_val)，鎖定既有的前值／預期／公佈值，避免後續備援誤覆蓋
+                if prev_db.get("actual_val") and prev_db.get("forecast_val"):
+                    row["previous_val"] = prev_db.get("previous_val") or row.get("previous_val")
                     row["forecast_val"] = prev_db["forecast_val"]
-                if not row.get("actual_val") and prev_db.get("actual_val"):
                     row["actual_val"] = prev_db["actual_val"]
+                else:
+                    if not row.get("previous_val") and prev_db.get("previous_val"):
+                        row["previous_val"] = prev_db["previous_val"]
+                    if not row.get("forecast_val") and prev_db.get("forecast_val"):
+                        row["forecast_val"] = prev_db["forecast_val"]
+                    if not row.get("actual_val") and prev_db.get("actual_val"):
+                        row["actual_val"] = prev_db["actual_val"]
                 if row.get("actual_val"):
                     row["impact_label"] = _compute_eps_impact(
                         row.get("actual_val"), row.get("forecast_val")
