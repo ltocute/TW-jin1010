@@ -1,19 +1,18 @@
-name: Generate Daily Reports (盤前早報 / 盤後覆盤)
+name: Generate 6H Comprehensive Reports (每 6 小時台美綜合報告)
 
 on:
   schedule:
-    # 台灣時間週一至五 08:10（UTC 00:10）-> 生成盤前早報 (pre_market)
-    - cron: "10 0 * * 1-5"
-    # 台灣時間週一至五 14:30（UTC 06:30）-> 生成盤後覆盤 (post_market)
-    - cron: "30 6 * * 1-5"
+    # 每 6 小時根據最新資料庫自動生成一篇綜合報告（台灣時間 02:00、08:00、14:00、20:00）
+    - cron: "0 */6 * * *"
   workflow_dispatch:
     inputs:
       report_type:
-        description: "選擇要手動生成的報告類型"
+        description: "選擇報告類型（預設 comprehensive 為每 6 小時綜合報告）"
         required: true
-        default: "pre_market"
+        default: "comprehensive"
         type: choice
         options:
+          - comprehensive
           - pre_market
           - post_market
 
@@ -21,12 +20,12 @@ permissions:
   contents: read
 
 concurrency:
-  group: generate-reports-${{ github.event.schedule || inputs.report_type || 'manual' }}
+  group: generate-reports-6h
   cancel-in-progress: false
 
 jobs:
   generate-report:
-    name: Generate Daily Market Report with Gemini
+    name: Generate 6-Hour Comprehensive Market Report
     runs-on: ubuntu-latest
     timeout-minutes: 10
 
@@ -44,7 +43,7 @@ jobs:
       - name: Install Python dependencies
         run: pip install -r scripts/requirements.txt
 
-      - name: Determine report type and generate report
+      - name: Generate 6-hour comprehensive report
         env:
           NEXT_PUBLIC_SUPABASE_URL: ${{ secrets.NEXT_PUBLIC_SUPABASE_URL }}
           SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
@@ -52,13 +51,8 @@ jobs:
         run: |
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
             REPORT_TYPE="${{ inputs.report_type }}"
-          elif [ "${{ github.event.schedule }}" = "10 0 * * 1-5" ]; then
-            REPORT_TYPE="pre_market"
-          elif [ "${{ github.event.schedule }}" = "30 6 * * 1-5" ]; then
-            REPORT_TYPE="post_market"
           else
-            echo "未預期的觸發排程，預設使用 pre_market"
-            REPORT_TYPE="pre_market"
+            REPORT_TYPE="comprehensive"
           fi
-          echo "執行報告生成類型: $REPORT_TYPE"
+          echo "執行綜合報告生成類型: $REPORT_TYPE"
           python scripts/generate_daily_report.py --type "$REPORT_TYPE"

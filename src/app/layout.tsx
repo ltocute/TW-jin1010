@@ -14,7 +14,7 @@ export const revalidate = 60;
 const ADSENSE_CLIENT_ID = process.env.NEXT_PUBLIC_ADSENSE_CLIENT_ID?.trim() ?? "";
 const HAS_ADSENSE = /^ca-pub-\d{10,20}$/.test(ADSENSE_CLIENT_ID);
 
-const DEFAULT_TITLE = `${SITE_NAME}｜台美高度連動極速財經快訊與財經日曆`;
+const DEFAULT_TITLE = `${SITE_NAME}｜台美政治財金即時新聞匯集・台股產業鏈連動終端`;
 
 export const metadata: Metadata = {
   metadataBase: new URL(SITE_URL),

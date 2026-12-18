@@ -47,8 +47,12 @@ export async function generateMetadata({
     };
   }
 
-  const typeLabel =
-    report.report_type === "pre_market" ? "盤前早報" : "盤後覆盤";
+  const isComprehensive = report.slug.includes("comprehensive");
+  const typeLabel = isComprehensive
+    ? "6 小時綜合報告"
+    : report.report_type === "pre_market"
+      ? "盤前早報"
+      : "盤後覆盤";
   const summaryDesc =
     report.summary_bullets.length > 0
       ? report.summary_bullets.slice(0, 2).join("；")
@@ -92,8 +96,13 @@ export default async function ReportDetailPage({
   const otherReports = recentReports
     .filter((r) => r.id !== report.id)
     .slice(0, 5);
+  const isComprehensive = report.slug.includes("comprehensive");
   const isPreMarket = report.report_type === "pre_market";
-  const typeLabel = isPreMarket ? "盤前早報" : "盤後覆盤";
+  const typeLabel = isComprehensive
+    ? "6H 綜合報告"
+    : isPreMarket
+      ? "盤前早報"
+      : "盤後覆盤";
 
   const pageUrl = absoluteUrl(`/reports/${report.slug}`);
   const stockCodes = extractStockCodes(report.content_md);
@@ -220,7 +229,7 @@ export default async function ReportDetailPage({
           <aside className="space-y-5 lg:col-span-4">
             <section className="rounded-xl border border-slate-200 bg-white p-4 shadow-2xs">
               <h2 className="text-sm font-bold text-[#0F172A]">
-                近期盤前早報・盤後覆盤
+                近期 6 小時綜合報告
               </h2>
               {otherReports.length === 0 ? (
                 <p className="mt-3 text-xs text-slate-500">
@@ -237,14 +246,18 @@ export default async function ReportDetailPage({
                         <div className="flex items-center justify-between gap-2">
                           <span
                             className={`rounded px-1.5 py-0.5 text-[10px] font-bold ${
-                              item.report_type === "pre_market"
-                                ? "bg-amber-50 text-amber-800"
-                                : "bg-indigo-50 text-indigo-700"
+                              item.slug.includes("comprehensive")
+                                ? "bg-red-50 text-[#DC2626]"
+                                : item.report_type === "pre_market"
+                                  ? "bg-amber-50 text-amber-800"
+                                  : "bg-indigo-50 text-indigo-700"
                             }`}
                           >
-                            {item.report_type === "pre_market"
-                              ? "盤前早報"
-                              : "盤後覆盤"}
+                            {item.slug.includes("comprehensive")
+                              ? "6H 綜合報告"
+                              : item.report_type === "pre_market"
+                                ? "盤前早報"
+                                : "盤後覆盤"}
                           </span>
                           <span className="font-mono text-[11px] text-slate-400">
                             {formatTaiwanDateLabel(item.published_at)}

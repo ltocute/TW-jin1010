@@ -1,9 +1,9 @@
-name: Sync Flash News (台美即時快訊與 Gemini 改寫)
+name: Sync News Hub (台美政治財金即時新聞匯集)
 
 on:
   schedule:
-    # 全天候每 5 分鐘精選上傳 1 則最新高價值快訊（每日最多 288 次，遠低於 1,000 RPD 免費額度）
-    - cron: "*/5 * * * *"
+    # 全天候每 30 分鐘抓取台美政治財金免費來源，篩選影響台股產業鏈之新聞（每日 48 次）
+    - cron: "*/30 * * * *"
   workflow_dispatch:
 
 permissions:
@@ -15,7 +15,7 @@ concurrency:
 
 jobs:
   sync-news:
-    name: Fetch 4-Layer Sources & Single-Batch Rewrite with Gemini
+    name: Fetch TW-US Politics & Finance Sources & Filter for TW Supply Chain
     runs-on: ubuntu-latest
     timeout-minutes: 10
 
@@ -33,7 +33,7 @@ jobs:
       - name: Install Python dependencies
         run: pip install -r scripts/requirements.txt
 
-      - name: Sync flash news to Supabase
+      - name: Sync filtered news to Supabase
         env:
           NEXT_PUBLIC_SUPABASE_URL: ${{ secrets.NEXT_PUBLIC_SUPABASE_URL }}
           SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}

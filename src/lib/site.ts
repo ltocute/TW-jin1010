@@ -10,7 +10,7 @@ export const SITE_URL = RAW_SITE_URL.replace(/\/+$/, "");
 export const SITE_NAME = "台股戰情 TW-Jin10";
 
 export const SITE_DESCRIPTION =
-  "專注台股與美股高度連動的 7×24 極速財經快訊與台美財經日曆。涵蓋台積電 ADR、費城半導體、輝達 NVDA、上市櫃重訊與前值／預期／公佈值對比及台股連動白話解讀。";
+  "專注台美政治財金即時新聞匯集與台股產業鏈連動分析。每 30 分鐘篩選影響台股產業鏈的台美政治與財經情報，每 6 小時自動產生綜合報告，並提供台美日財經日曆。";
 
 /** 將站內相對路徑轉為絕對網址 */
 export function absoluteUrl(path = "/"): string {

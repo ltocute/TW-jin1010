@@ -57,9 +57,9 @@ from config import (
 
 logger = configure_logging("fetch_news")
 
-# 硬性 TPM 煞車與每 5 分鐘精選上傳 1 則參數
-MAX_CANDIDATES_FOR_AI = 6
-MAX_UPLOAD_PER_RUN = 1
+# 硬性 TPM 煞車與每 30 分鐘精選上傳（聚焦影響台股產業鏈之政治財金新聞）
+MAX_CANDIDATES_FOR_AI = 15
+MAX_UPLOAD_PER_RUN = 6
 MAX_SUMMARY_CHARS = 120
 MAX_NEWS_AGE_HOURS = 8
 EXISTING_TITLES_HOURS = 12
@@ -542,15 +542,17 @@ def build_batch_prompt(
     """組裝精簡的單次 Batch Prompt（嚴控字元數 <= 12,000 / 約 8,000 Tokens）"""
     today_str = now_tw().strftime("%Y-%m-%d")
 
-    system_prompt = f"""你是「台股戰情 TW-Jin10」財經編輯，將政府政策、重訊、台股媒體與國際半導體新聞改寫為精簡金十快訊。
+    system_prompt = f"""你是「台股戰情 TW-Jin10」即時新聞匯集主編，專責篩選台美政治與財金新聞中「會實質影響台股產業鏈」的情報。
 {COMPLIANCE_SYSTEM_RULE}
-【跨來源去重 — 最高優先級】若候選新聞與 existing_titles 或同批次前面條目報導的是同一事件（如同一央行利率決議、同一公司出口管制、同一波房市管制、同一檔處置股），除非有重大新數據突破，否則一律設為 "skip": true！寧可多 skip，絕不重複洗版。
+【台股產業鏈相關性過濾 — 最高優先級】
+1. 若候選新聞與台股產業鏈（半導體、AI 伺服器、電子代工、記憶體、蘋概、航運、重電能源、軍工、生技、金融、營建、關稅貿易、匯率美債、台海地緣政治）**無明顯實質影響**（例如純地方選舉口水、娛樂消費、無關美股餐飲零售），一律設為 "skip": true！
+2. 若候選新聞與 existing_titles 或同批次前面條目報導同一事件且無重大新數據，一律設為 "skip": true，絕不重複洗版。
 【輸出規則】
-1. 僅依標題與摘要客觀重組 1~3 句快訊，嚴禁全文照抄。
-2. 政府政策新聞 category 設為 macro，tw_impact 點出受影響之台股產業族群（嚴禁個股買賣建議）。
-3. source_name 保留精簡名稱（財訊、行政院、經濟部、鉅亨網、中央社、證交所、櫃買中心、CNBC）。
-4. importance 1~5（重大總經／權值劇烈波動／台積電重大消息才給 4~5）；僅 skip=false 且 importance>=4 產出英文 slug（{today_str}-short-keyword），其餘 null。
-5. tags 2~5 個（含台股 4 碼代號或族群詞）。"""
+1. 僅依標題與摘要客觀重組 1~3 句高密度繁中新聞摘要，嚴禁全文照抄。
+2. 政治、關稅、央行與政府部會新聞 category 設為 macro，tw_impact 必須明確點出受惠或受影響之台股產業鏈族群（嚴禁個股買賣建議）。
+3. source_name 保留精簡來源名稱（如 財訊、行政院、經濟部、鉅亨網、中央社、證交所、CNBC、Politico、BBC、Fed官方）。
+4. importance 1~5（重大總經／關稅制裁／權值劇烈波動／台積電重大消息才給 4~5）；僅 skip=false 且 importance>=4 產出英文 slug（{today_str}-short-keyword），其餘 null。
+5. tags 2~5 個（含台股 4 碼代號、產業鏈名稱或政策關鍵字）。"""
 
     payload = {
         "existing_titles": existing_titles[:EXISTING_TITLES_LIMIT],
@@ -819,7 +821,7 @@ def main() -> int:
         logger.info("經 Gemini 跨來源去重後無新事件需寫入（略過重複=%d）。", skipped_dupes)
         return 0
 
-    # 依「重要度高優先 + 最新發佈時間」排序，每次 5 分鐘排程嚴格只精選上傳 1 則
+    # 依「重要度高優先 + 最新發佈時間」排序，每次 30 分鐘排程精選最多 MAX_UPLOAD_PER_RUN 則影響台股產業鏈之新聞
     rows_to_insert.sort(
         key=lambda r: (int(r.get("importance", 0)), str(r.get("published_at", ""))),
         reverse=True,

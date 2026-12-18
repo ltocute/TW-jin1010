@@ -14,7 +14,7 @@ export function Navbar({ isConfigured }: NavbarProps) {
   const navItems = [
     {
       href: "/",
-      label: "7×24 即時快訊",
+      label: "即時新聞匯集",
       icon: Zap,
       active: pathname === "/",
     },
@@ -44,7 +44,7 @@ export function Navbar({ isConfigured }: NavbarProps) {
               </span>
             </div>
             <span className="hidden text-[11px] text-slate-500 sm:inline">
-              台美高度連動極速快訊・總經日曆終端
+              台美政治財金・台股產業鏈即時新聞匯集
             </span>
           </div>
         </Link>

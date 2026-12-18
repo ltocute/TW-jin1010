@@ -364,7 +364,7 @@ export function HomeTerminal({
             <span className="text-xs font-medium text-slate-500">
               共顯示{" "}
               <strong className="text-[#0F172A]">{filteredNews.length}</strong>{" "}
-              則快訊
+              則新聞
             </span>
           </div>
 
@@ -612,50 +612,57 @@ export function HomeTerminal({
           {/* 1. 今日重要財經日曆卡片 */}
           <TodayCalendarCard events={events} todayKey={todayKey} />
 
-          {/* 2. 盤前早報／盤後覆盤深度報告卡片 */}
+          {/* 2. 每 6 小時台美政治財金綜合報告卡片 */}
           {reports.length > 0 ? (
             <section
-              aria-label="盤前早報與盤後覆盤"
+              aria-label="每 6 小時綜合報告"
               className="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-2xs"
             >
               <div className="flex items-center justify-between border-b border-slate-200 bg-[#F8FAFC] px-4 py-3">
                 <div className="flex items-center gap-1.5">
                   <FileText className="h-4 w-4 text-[#0F172A]" />
                   <h2 className="text-sm font-bold text-[#0F172A]">
-                    盤前早報・盤後覆盤
+                    每 6 小時綜合報告
                   </h2>
                 </div>
-                <span className="text-[11px] text-slate-500">深度整理</span>
+                <span className="text-[11px] text-slate-500">每 6H 自動生成</span>
               </div>
               <ul className="divide-y divide-slate-100 p-2">
-                {reports.map((report) => (
-                  <li key={report.id}>
-                    <Link
-                      href={`/reports/${report.slug}`}
-                      className="block rounded-lg p-2.5 transition hover:bg-[#F8FAFC]"
-                    >
-                      <div className="flex items-center justify-between gap-2">
-                        <span
-                          className={`rounded px-1.5 py-0.5 text-[10px] font-bold ${
-                            report.report_type === "pre_market"
-                              ? "bg-amber-50 text-amber-800 ring-1 ring-amber-200"
-                              : "bg-indigo-50 text-indigo-700 ring-1 ring-indigo-200"
-                          }`}
-                        >
-                          {report.report_type === "pre_market"
-                            ? "盤前早報"
-                            : "盤後覆盤"}
-                        </span>
-                        <span className="font-mono text-[11px] text-slate-400">
-                          {formatTaiwanDateLabel(report.published_at)}
-                        </span>
-                      </div>
-                      <p className="mt-1.5 text-xs font-bold leading-snug text-[#0F172A]">
-                        {report.title}
-                      </p>
-                    </Link>
-                  </li>
-                ))}
+                {reports.map((report) => {
+                  const isComprehensive = report.slug.includes("comprehensive");
+                  const badgeText = isComprehensive
+                    ? "6H 綜合報告"
+                    : report.report_type === "pre_market"
+                      ? "盤前早報"
+                      : "盤後覆盤";
+                  const badgeStyle = isComprehensive
+                    ? "bg-red-50 text-[#DC2626] ring-1 ring-red-200"
+                    : report.report_type === "pre_market"
+                      ? "bg-amber-50 text-amber-800 ring-1 ring-amber-200"
+                      : "bg-indigo-50 text-indigo-700 ring-1 ring-indigo-200";
+                  return (
+                    <li key={report.id}>
+                      <Link
+                        href={`/reports/${report.slug}`}
+                        className="block rounded-lg p-2.5 transition hover:bg-[#F8FAFC]"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span
+                            className={`rounded px-1.5 py-0.5 text-[10px] font-bold ${badgeStyle}`}
+                          >
+                            {badgeText}
+                          </span>
+                          <span className="font-mono text-[11px] text-slate-400">
+                            {formatTaiwanDateLabel(report.published_at)}
+                          </span>
+                        </div>
+                        <p className="mt-1.5 text-xs font-bold leading-snug text-[#0F172A]">
+                          {report.title}
+                        </p>
+                      </Link>
+                    </li>
+                  );
+                })}
               </ul>
             </section>
           ) : null}
