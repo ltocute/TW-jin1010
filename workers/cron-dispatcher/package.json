@@ -1,0 +1,10 @@
+{
+  "name": "tw-jin10-cron-dispatcher",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "dev": "wrangler dev --test-scheduled",
+    "deploy": "wrangler deploy",
+    "types": "wrangler types"
+  }
+}

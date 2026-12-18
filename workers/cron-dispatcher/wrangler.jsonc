@@ -1,0 +1,20 @@
+{
+  "$schema": "https://raw.githubusercontent.com/cloudflare/workers-sdk/main/packages/wrangler/config-schema.json",
+  "name": "tw-jin10-cron-dispatcher",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-18",
+  "observability": {
+    "enabled": true,
+    "traces": {
+      "enabled": true
+    }
+  },
+  "vars": {
+    "GITHUB_OWNER": "ltocute",
+    "GITHUB_REPO": "TW-jin1010",
+    "GITHUB_REF": "main"
+  },
+  "triggers": {
+    "crons": ["*/5 * * * *"]
+  }
+}
