@@ -26,6 +26,8 @@ from pathlib import Path
 from typing import Any, Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+import requests
+
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from config import (
     CALENDAR_MODEL_CHAIN,
@@ -40,16 +42,23 @@ from config import (
     get_supabase_client,
     now_tw,
     safe_http_get,
+    warm_vercel_cache,
 )
 
 logger = configure_logging("fetch_calendar")
 
 FOREX_FACTORY_URL = "https://nfs.faireconomy.media/ff_calendar_thisweek.json"
 TRADINGVIEW_CALENDAR_URL = "https://economic-calendar.tradingview.com/events"
+TRADINGVIEW_SCANNER_URL = "https://scanner.tradingview.com/america/scan"
 CBC_NEWS_URL = "https://www.cbc.gov.tw/tw/lp-357-1.html"
 NASDAQ_EARNINGS_URL = "https://api.nasdaq.com/api/calendar/earnings"
+NASDAQ_SURPRISE_URL_TMPL = "https://api.nasdaq.com/api/company/{symbol}/earnings-surprise"
 FINNHUB_EARNINGS_URL = "https://finnhub.io/api/v1/calendar/earnings"
 CENTRAL_BANKS_JSON_PATH = Path(__file__).resolve().parent / "data" / "central_banks.json"
+
+US_TECH_TV_EXCHANGE: dict[str, str] = {
+    "TSM": "NYSE",
+}
 
 IMPACT_TO_STARS = {"High": 3, "Medium": 2}
 BOJ_TITLE_KEYWORDS = ("boj", "policy rate", "monetary policy")
@@ -77,6 +86,13 @@ def _build_calendar_schema():
         _types_namespace={"EnrichedCalendarEvent": EnrichedCalendarEvent}
     )
     return BatchCalendarResponse
+
+
+def _get_ny_tz():
+    try:
+        return ZoneInfo("America/New_York")
+    except ZoneInfoNotFoundError:
+        return timezone(timedelta(hours=-5))
 
 
 def _eastern_to_taipei_iso(us_date_ymd: str, hour: int, minute: int) -> str:
@@ -928,11 +944,234 @@ def enrich_earnings_with_finnhub(rows_by_key: dict[str, dict[str, Any]]) -> None
     logger.info("美股財報【Finnhub 增強】已補齊／更新 %d 筆關鍵科技股財報數據。", updated)
 
 
+def _parse_usd_number(val: str | None) -> float | None:
+    if not val:
+        return None
+    cleaned = re.sub(r"[^0-9.\-]", "", str(val))
+    try:
+        return float(cleaned)
+    except ValueError:
+        return None
+
+
+def _compute_eps_impact(actual_str: str | None, forecast_str: str | None) -> str:
+    if actual_str is None:
+        return "pending"
+    act = _parse_usd_number(actual_str)
+    fcst = _parse_usd_number(forecast_str)
+    if act is None or fcst is None:
+        return "neutral"
+    diff = act - fcst
+    if diff > 0.01:
+        return "bullish_tw"
+    if diff < -0.01:
+        return "bearish_tw"
+    return "neutral"
+
+
+def fetch_nasdaq_prior_quarter_eps(symbol: str) -> str | None:
+    """當股票剛公佈本季財報時，從 Nasdaq earnings-surprise 查詢上一季實際 EPS 作為前值"""
+    nasdaq_headers = {
+        **DEFAULT_HEADERS,
+        "Accept": "application/json, text/plain, */*",
+        "Origin": "https://www.nasdaq.com",
+        "Referer": "https://www.nasdaq.com/",
+    }
+    resp = safe_http_get(
+        NASDAQ_SURPRISE_URL_TMPL.format(symbol=symbol.upper()),
+        logger=logger,
+        timeout=6,
+        headers=nasdaq_headers,
+    )
+    if resp is None:
+        return None
+    try:
+        rows = (
+            ((resp.json().get("data") or {}).get("earningsSurpriseTable") or {}).get(
+                "rows"
+            )
+            or []
+        )
+        if rows and rows[0].get("eps") is not None:
+            return f"${float(rows[0]['eps']):.2f}"
+    except Exception:
+        return None
+    return None
+
+
+def fetch_tradingview_earnings_snapshot() -> dict[str, dict[str, Any]]:
+    """單次 POST TradingView 免費 Scanner API，取得 15 檔美股關鍵科技股最新公佈 EPS 與下季預期 EPS"""
+    tickers = [
+        f"{US_TECH_TV_EXCHANGE.get(sym, 'NASDAQ')}:{sym}"
+        for sym in US_TECH_WATCHLIST
+    ]
+    payload = {
+        "symbols": {"tickers": tickers},
+        "columns": [
+            "name",
+            "earnings_per_share_fq",
+            "earnings_per_share_forecast_next_fq",
+            "earnings_release_date",
+            "earnings_release_next_date",
+        ],
+    }
+    try:
+        resp = requests.post(
+            TRADINGVIEW_SCANNER_URL,
+            json=payload,
+            headers={**DEFAULT_HEADERS, "Content-Type": "application/json"},
+            timeout=10,
+        )
+        resp.raise_for_status()
+        data = resp.json().get("data") or []
+    except Exception as exc:
+        logger.warning("TradingView 財報 Scanner 查詢失敗（略過）: %s", exc)
+        return {}
+
+    snapshot: dict[str, dict[str, Any]] = {}
+    for row in data:
+        cols = row.get("d") or []
+        if len(cols) < 5:
+            continue
+        sym = str(cols[0] or "").upper().strip()
+        if sym not in US_TECH_WATCHLIST:
+            continue
+        snapshot[sym] = {
+            "latest_eps": float(cols[1]) if cols[1] is not None else None,
+            "next_forecast_eps": float(cols[2]) if cols[2] is not None else None,
+            "last_release_ts": int(cols[3]) if cols[3] is not None else None,
+            "next_release_ts": int(cols[4]) if cols[4] is not None else None,
+        }
+
+    logger.info(
+        "美股財報【TradingView Scanner】成功取得 %d/%d 檔科技股 EPS 實際值與預期值。",
+        len(snapshot),
+        len(US_TECH_WATCHLIST),
+    )
+    return snapshot
+
+
+def enrich_earnings_with_tradingview(
+    rows_by_key: dict[str, dict[str, Any]],
+    tv_snapshot: dict[str, dict[str, Any]],
+) -> None:
+    """
+    以 TradingView 統一口徑（Non-GAAP EPS）精準補齊：
+    1. 近 7 天剛公佈的財報：補上 actual_val、保留原本本季 forecast_val（絕不用下季預期覆蓋）、
+       從 Nasdaq 補上上一季 previous_val，並自動判定 bullish_tw / bearish_tw / neutral。
+    2. 未來 90 天內即將公佈的 15 檔關鍵科技股財報：補上 previous_val（最新一季實際 EPS）
+       與一致口徑之 forecast_val（下季市場預期 EPS）。
+    """
+    if not tv_snapshot:
+        return
+
+    today = now_tw().date()
+    ny_tz = _get_ny_tz()
+
+    # 1. 先檢視 rows_by_key 中已存在事件（例如 Nasdaq 抓到的昨日或未來 14 天事件）
+    matched_recent_syms: set[str] = set()
+    matched_future_syms: set[str] = set()
+
+    for event_key, row in list(rows_by_key.items()):
+        m = re.match(r"^us_earn_([A-Z0-9]+)_(\d{8})$", event_key)
+        if not m:
+            continue
+        sym, ymd = m.group(1), m.group(2)
+        tv = tv_snapshot.get(sym)
+        if not tv:
+            continue
+
+        ev_date = date(int(ymd[:4]), int(ymd[4:6]), int(ymd[6:8]))
+        last_ts = tv.get("last_release_ts")
+        last_date_ny = (
+            datetime.fromtimestamp(last_ts, tz=timezone.utc).astimezone(ny_tz).date()
+            if last_ts
+            else None
+        )
+
+        # 判斷是否為「剛剛公佈完畢」的這一季（發佈日與事件日誤差 <= 2 天）
+        if last_date_ny and abs((ev_date - last_date_ny).days) <= 2 and tv["latest_eps"] is not None:
+            matched_recent_syms.add(sym)
+            actual_str = f"${tv['latest_eps']:.2f}"
+            row["actual_val"] = actual_str
+            # 確保 previous_val 是上一季實際 EPS（不是去年同期或 null）
+            prior_eps = fetch_nasdaq_prior_quarter_eps(sym)
+            if prior_eps:
+                row["previous_val"] = prior_eps
+            row["impact_label"] = _compute_eps_impact(actual_str, row.get("forecast_val"))
+        elif ev_date >= today:
+            matched_future_syms.add(sym)
+            if tv["latest_eps"] is not None:
+                row["previous_val"] = f"${tv['latest_eps']:.2f}"
+            if tv["next_forecast_eps"] is not None:
+                row["forecast_val"] = f"${tv['next_forecast_eps']:.2f}"
+            row["actual_val"] = None
+            row["impact_label"] = "pending"
+
+    # 2. 補齊近 7 天剛公佈、或未來 90 天內將公佈但 Nasdaq 14 天視窗未涵蓋的 15 檔關鍵科技股
+    for sym, tv in tv_snapshot.items():
+        meta = US_TECH_WATCHLIST[sym]
+
+        # 2a. 近 7 天內剛公佈的財報（補上 actual_val）
+        last_ts = tv.get("last_release_ts")
+        if last_ts and sym not in matched_recent_syms and tv["latest_eps"] is not None:
+            last_dt_ny = datetime.fromtimestamp(last_ts, tz=timezone.utc).astimezone(ny_tz)
+            if 0 <= (today - last_dt_ny.date()).days <= 7:
+                us_ymd = last_dt_ny.strftime("%Y-%m-%d")
+                event_key = make_us_earnings_event_key(sym, us_ymd)
+                if event_key not in rows_by_key:
+                    actual_str = f"${tv['latest_eps']:.2f}"
+                    prior_eps = fetch_nasdaq_prior_quarter_eps(sym)
+                    event_time_tw = last_dt_ny.astimezone(TW_TZ).isoformat(timespec="seconds")
+                    rows_by_key[event_key] = {
+                        "event_key": event_key,
+                        "event_time": event_time_tw,
+                        "country": "US",
+                        "title": f"{meta['name']} ({sym}) 季度財報",
+                        "importance": int(meta.get("importance", 3)),
+                        "previous_val": prior_eps,
+                        "forecast_val": None,
+                        "actual_val": actual_str,
+                        "impact_label": "neutral",
+                        "tw_note": meta["tw_note"],
+                    }
+
+        # 2b. 未來 90 天內即將公佈的財報（補齊前值＋下季預期）
+        next_ts = tv.get("next_release_ts")
+        if next_ts and sym not in matched_future_syms:
+            next_dt_ny = datetime.fromtimestamp(next_ts, tz=timezone.utc).astimezone(ny_tz)
+            days_ahead = (next_dt_ny.date() - today).days
+            if 0 <= days_ahead <= 90:
+                us_ymd = next_dt_ny.strftime("%Y-%m-%d")
+                event_key = make_us_earnings_event_key(sym, us_ymd)
+                if event_key not in rows_by_key:
+                    rows_by_key[event_key] = {
+                        "event_key": event_key,
+                        "event_time": _eastern_to_taipei_iso(us_ymd, 16, 30),
+                        "country": "US",
+                        "title": f"{meta['name']} ({sym}) 季度財報",
+                        "importance": int(meta.get("importance", 3)),
+                        "previous_val": (
+                            f"${tv['latest_eps']:.2f}" if tv["latest_eps"] is not None else None
+                        ),
+                        "forecast_val": (
+                            f"${tv['next_forecast_eps']:.2f}"
+                            if tv["next_forecast_eps"] is not None
+                            else None
+                        ),
+                        "actual_val": None,
+                        "impact_label": "pending",
+                        "tw_note": meta["tw_note"],
+                    }
+
+
 def collect_us_tech_earnings_rows() -> list[dict[str, Any]]:
     rows_by_key, ok_days = fetch_nasdaq_earnings()
     if ok_days == 0:
         logger.warning("Nasdaq 財報 API 全數失敗或遭限流，啟動 yfinance 核心 6 檔備援...")
         rows_by_key = fetch_yfinance_earnings_fallback()
+    tv_snapshot = fetch_tradingview_earnings_snapshot()
+    enrich_earnings_with_tradingview(rows_by_key, tv_snapshot)
     enrich_earnings_with_finnhub(rows_by_key)
     return list(rows_by_key.values())
 
@@ -1009,10 +1248,10 @@ def main() -> int:
                     f"   - [{cb['event_key']}] {cb['event_time']} | {cb['country']} {cb['importance']}★ | {cb['title']} | 前值={cb['previous_val']} 預期={cb['forecast_val']} 公佈={cb['actual_val']}"
                 )
         if run_earnings:
-            print(f"3. 美股關鍵科技股財報 (昨～未來14天)：{len(earnings_rows)} 筆")
-            for er in earnings_rows[:5]:
+            print(f"3. 美股關鍵科技股財報 (含近7天公佈值＋未來90天)：{len(earnings_rows)} 筆")
+            for er in sorted(earnings_rows, key=lambda x: x["event_time"])[:15]:
                 print(
-                    f"   - [{er['event_key']}] {er['event_time']} | {er['importance']}★ | {er['title']} (預期: {er['forecast_val']})"
+                    f"   - [{er['event_key']}] {er['event_time']} | {er['importance']}★ | {er['title']} | 前值={er['previous_val']} 預期={er['forecast_val']} 公佈={er['actual_val']} ({er['impact_label']})"
                 )
         return 0
 
@@ -1030,7 +1269,33 @@ def main() -> int:
             merged_by_key[row["event_key"]] = row
 
     if run_earnings:
+        # 查詢資料庫既有 us_earn_% 紀錄，避免已公佈財報在 Nasdaq 逾時時被清空 previous_val / forecast_val
+        earn_keys = [row["event_key"] for row in earnings_rows]
+        existing_earn_map: dict[str, dict[str, Any]] = {}
+        if earn_keys:
+            ex_res = (
+                supabase.table("economic_events")
+                .select("event_key, previous_val, forecast_val, actual_val")
+                .in_("event_key", earn_keys)
+                .execute()
+            )
+            existing_earn_map = {
+                str(r["event_key"]): r for r in (ex_res.data or [])
+            }
+
         for row in earnings_rows:
+            prev_db = existing_earn_map.get(row["event_key"])
+            if prev_db:
+                if not row.get("previous_val") and prev_db.get("previous_val"):
+                    row["previous_val"] = prev_db["previous_val"]
+                if not row.get("forecast_val") and prev_db.get("forecast_val"):
+                    row["forecast_val"] = prev_db["forecast_val"]
+                if not row.get("actual_val") and prev_db.get("actual_val"):
+                    row["actual_val"] = prev_db["actual_val"]
+                if row.get("actual_val"):
+                    row["impact_label"] = _compute_eps_impact(
+                        row.get("actual_val"), row.get("forecast_val")
+                    )
             merged_by_key[row["event_key"]] = row
 
     all_rows = list(merged_by_key.values())
@@ -1049,6 +1314,7 @@ def main() -> int:
         len(all_rows),
         args.scope,
     )
+    warm_vercel_cache(logger, paths=("/", "/calendar"))
     return 0
 
 
