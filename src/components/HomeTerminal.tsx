@@ -1,6 +1,14 @@
 "use client";
 
-import { Fragment, useCallback, useEffect, useMemo, useState, useTransition } from "react";
+import {
+  Fragment,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useTransition,
+} from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import {
@@ -19,13 +27,17 @@ import {
   Star,
   TrendingDown,
   TrendingUp,
+  Volume2,
+  VolumeX,
   X,
 } from "lucide-react";
 import { AdSlot } from "@/components/AdSlot";
 import { TodayCalendarCard } from "@/components/TodayCalendarCard";
 import { COMPLIANCE_DISCLAIMER } from "@/data/mock-data";
 import { formatTaiwanDateLabel, formatTaiwanTime } from "@/lib/formatters";
+import { playNewsAlertSound, unlockAudioContext } from "@/lib/sound";
 import { isTaiwanStockCode } from "@/lib/stocks";
+import { getBrowserSupabaseClient } from "@/lib/supabase-browser";
 import type {
   DailyReport,
   EconomicEvent,
@@ -86,6 +98,8 @@ function renderSentimentBadge(sentiment: FlashNewsSentiment | null) {
   );
 }
 
+const SOUND_PREF_KEY = "tw_jin10_sound_enabled";
+
 export function HomeTerminal({
   initialNews,
   events,
@@ -95,14 +109,98 @@ export function HomeTerminal({
 }: HomeTerminalProps) {
   const router = useRouter();
   const [isRefreshing, startRefreshTransition] = useTransition();
+  const [newsList, setNewsList] = useState<FlashNews[]>(initialNews);
   const [autoSync, setAutoSync] = useState(true);
   const [countdown, setCountdown] = useState(60);
+  const [soundEnabled, setSoundEnabled] = useState(true);
+  const [isRealtimeLive, setIsRealtimeLive] = useState(false);
+  const [recentNewIds, setRecentNewIds] = useState<string[]>([]);
+
+  const soundEnabledRef = useRef(true);
+  const seenIdsRef = useRef<Set<string>>(
+    new Set(initialNews.map((item) => item.id))
+  );
 
   const [selectedCategory, setSelectedCategory] =
     useState<CategoryFilter>("all");
   const [onlyImportant, setOnlyImportant] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [activeTag, setActiveTag] = useState<string | null>(null);
+
+  // 同步 soundEnabledRef 供 Realtime callback 讀取最新狀態
+  useEffect(() => {
+    soundEnabledRef.current = soundEnabled;
+  }, [soundEnabled]);
+
+  // 掛載後讀取使用者先前儲存的提醒聲開關，並於首次互動解鎖瀏覽器 AudioContext
+  useEffect(() => {
+    try {
+      const saved = window.localStorage.getItem(SOUND_PREF_KEY);
+      if (saved === "0") {
+        setSoundEnabled(false);
+        soundEnabledRef.current = false;
+      }
+    } catch {
+      // 無痕模式等情況略過
+    }
+
+    const handleFirstInteract = () => {
+      unlockAudioContext();
+    };
+    window.addEventListener("pointerdown", handleFirstInteract, { once: true });
+    window.addEventListener("keydown", handleFirstInteract, { once: true });
+    return () => {
+      window.removeEventListener("pointerdown", handleFirstInteract);
+      window.removeEventListener("keydown", handleFirstInteract);
+    };
+  }, []);
+
+  const toggleSound = useCallback(() => {
+    unlockAudioContext();
+    setSoundEnabled((prev) => {
+      const next = !prev;
+      soundEnabledRef.current = next;
+      try {
+        window.localStorage.setItem(SOUND_PREF_KEY, next ? "1" : "0");
+      } catch {
+        // 靜默略過
+      }
+      if (next) {
+        // 開啟時試播一聲輕提醒音，讓使用者立即確認音效正常
+        playNewsAlertSound(false);
+      }
+      return next;
+    });
+  }, []);
+
+  const markNewArrival = useCallback((arrivedItems: FlashNews[]) => {
+    if (arrivedItems.length === 0) return;
+    const ids = arrivedItems.map((item) => item.id);
+    const hasImportant = arrivedItems.some((item) => item.importance >= 4);
+
+    if (soundEnabledRef.current) {
+      playNewsAlertSound(hasImportant);
+    }
+
+    setRecentNewIds((prev) => Array.from(new Set([...ids, ...prev])).slice(0, 20));
+    window.setTimeout(() => {
+      setRecentNewIds((prev) => prev.filter((id) => !ids.includes(id)));
+    }, 20000);
+  }, []);
+
+  // 當 router.refresh() 帶入最新 SSR initialNews 時，合併更新並偵測是否有新進新聞
+  useEffect(() => {
+    const newlyArrived = initialNews.filter(
+      (item) => !seenIdsRef.current.has(item.id)
+    );
+    if (newlyArrived.length > 0) {
+      for (const item of newlyArrived) {
+        seenIdsRef.current.add(item.id);
+      }
+      markNewArrival(newlyArrived);
+    }
+    setNewsList(initialNews);
+  }, [initialNews, markNewArrival]);
 
   const triggerRefresh = useCallback(() => {
     setCountdown(60);
@@ -111,7 +209,82 @@ export function HomeTerminal({
     });
   }, [router]);
 
-  // 僅在分頁可見且開啟自動同步時，每 60 秒背景呼叫 router.refresh() 同步最新指標、快訊與日曆
+  // Supabase Realtime 即時訂閱：後端寫入新聞／指標／日曆／報告時，前端秒級自動更新並響鈴
+  useEffect(() => {
+    if (!isConfigured || !autoSync) {
+      setIsRealtimeLive(false);
+      return;
+    }
+
+    const client = getBrowserSupabaseClient();
+    if (!client) return;
+
+    let refreshTimer: number | null = null;
+    const scheduleServerRefresh = () => {
+      if (refreshTimer !== null) {
+        window.clearTimeout(refreshTimer);
+      }
+      refreshTimer = window.setTimeout(() => {
+        setCountdown(60);
+        startRefreshTransition(() => {
+          router.refresh();
+        });
+      }, 1500);
+    };
+
+    const channel = client
+      .channel("tw-jin10-realtime-live")
+      .on(
+        "postgres_changes",
+        { event: "INSERT", schema: "public", table: "flash_news" },
+        (payload) => {
+          const incoming = payload.new as FlashNews;
+          if (!incoming || !incoming.id) return;
+          const normalized: FlashNews = {
+            ...incoming,
+            tags: Array.isArray(incoming.tags) ? incoming.tags : [],
+          };
+
+          if (!seenIdsRef.current.has(normalized.id)) {
+            seenIdsRef.current.add(normalized.id);
+            setNewsList((prev) => {
+              if (prev.some((n) => n.id === normalized.id)) return prev;
+              return [normalized, ...prev].slice(0, 80);
+            });
+            markNewArrival([normalized]);
+            scheduleServerRefresh();
+          }
+        }
+      )
+      .on(
+        "postgres_changes",
+        { event: "*", schema: "public", table: "market_tickers" },
+        scheduleServerRefresh
+      )
+      .on(
+        "postgres_changes",
+        { event: "*", schema: "public", table: "economic_events" },
+        scheduleServerRefresh
+      )
+      .on(
+        "postgres_changes",
+        { event: "*", schema: "public", table: "daily_reports" },
+        scheduleServerRefresh
+      )
+      .subscribe((status) => {
+        setIsRealtimeLive(status === "SUBSCRIBED");
+      });
+
+    return () => {
+      if (refreshTimer !== null) {
+        window.clearTimeout(refreshTimer);
+      }
+      setIsRealtimeLive(false);
+      client.removeChannel(channel);
+    };
+  }, [isConfigured, autoSync, markNewArrival, router]);
+
+  // 雙重保險：分頁可見且開啟自動同步時，每 60 秒背景呼叫 router.refresh() 同步最新指標、快訊與日曆
   useEffect(() => {
     if (!autoSync) return;
     const timer = window.setInterval(() => {
@@ -132,7 +305,7 @@ export function HomeTerminal({
   // 統計熱門連動標籤（依出現次數排序，取前 12 個）
   const popularTags = useMemo(() => {
     const counts = new Map<string, number>();
-    for (const item of initialNews) {
+    for (const item of newsList) {
       for (const tag of item.tags) {
         counts.set(tag, (counts.get(tag) ?? 0) + 1);
       }
@@ -140,19 +313,19 @@ export function HomeTerminal({
     return Array.from(counts.entries())
       .sort((a, b) => b[1] - a[1])
       .slice(0, 12);
-  }, [initialNews]);
+  }, [newsList]);
 
   // 重要標紅快訊總數
   const importantCount = useMemo(
-    () => initialNews.filter((n) => n.importance >= 4).length,
-    [initialNews]
+    () => newsList.filter((n) => n.importance >= 4).length,
+    [newsList]
   );
 
   // 多條件即時篩選
   const filteredNews = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
 
-    return initialNews.filter((item) => {
+    return newsList.filter((item) => {
       if (selectedCategory !== "all" && item.category !== selectedCategory) {
         return false;
       }
@@ -173,7 +346,7 @@ export function HomeTerminal({
       }
       return true;
     });
-  }, [initialNews, selectedCategory, onlyImportant, activeTag, searchQuery]);
+  }, [newsList, selectedCategory, onlyImportant, activeTag, searchQuery]);
 
   const handleTagClick = (tag: string) => {
     setActiveTag((prev) => (prev === tag ? null : tag));
@@ -187,8 +360,8 @@ export function HomeTerminal({
   };
 
   const latestDateLabel =
-    initialNews.length > 0
-      ? formatTaiwanDateLabel(initialNews[0].published_at)
+    newsList.length > 0
+      ? formatTaiwanDateLabel(newsList[0].published_at)
       : todayKey;
 
   return (
@@ -327,11 +500,23 @@ export function HomeTerminal({
                 台灣時間 (UTC+8)
               </span>
               <div className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2 py-0.5 text-[11px] text-slate-600">
+                {isRealtimeLive ? (
+                  <span
+                    className="inline-flex items-center gap-1 font-semibold text-emerald-700"
+                    title="已建立後端即時推送連線，有新資料立即更新"
+                  >
+                    <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-500" />
+                    即時連線
+                  </span>
+                ) : null}
+                {isRealtimeLive ? (
+                  <span className="text-slate-300">|</span>
+                ) : null}
                 <button
                   type="button"
                   onClick={triggerRefresh}
                   disabled={isRefreshing}
-                  title="立即同步最新快訊與指標"
+                  title="立即同步最新新聞與指標"
                   className="inline-flex items-center gap-1 font-semibold text-[#0F172A] hover:text-[#DC2626] disabled:opacity-60"
                 >
                   <RefreshCw
@@ -350,7 +535,7 @@ export function HomeTerminal({
                   type="button"
                   onClick={() => setAutoSync((prev) => !prev)}
                   aria-label={autoSync ? "暫停自動同步" : "恢復自動同步"}
-                  title={autoSync ? "暫停 60 秒自動同步" : "恢復 60 秒自動同步"}
+                  title={autoSync ? "暫停自動同步" : "恢復自動同步"}
                   className="inline-flex items-center text-slate-500 hover:text-[#0F172A]"
                 >
                   {autoSync ? (
@@ -360,6 +545,36 @@ export function HomeTerminal({
                   )}
                 </button>
               </div>
+
+              {/* 新聞更新提醒聲開／關按鍵 */}
+              <button
+                type="button"
+                onClick={toggleSound}
+                aria-pressed={soundEnabled}
+                aria-label={soundEnabled ? "關閉新聞更新提醒聲" : "開啟新聞更新提醒聲"}
+                title={
+                  soundEnabled
+                    ? "點擊關閉即時新聞提醒聲"
+                    : "點擊開啟即時新聞提醒聲（開啟時將試播提示音）"
+                }
+                className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] font-semibold transition ${
+                  soundEnabled
+                    ? "border-amber-300 bg-amber-50 text-amber-800 hover:bg-amber-100"
+                    : "border-slate-200 bg-slate-100 text-slate-500 hover:bg-slate-200 hover:text-[#0F172A]"
+                }`}
+              >
+                {soundEnabled ? (
+                  <>
+                    <Volume2 className="h-3 w-3 text-amber-600" />
+                    <span>提醒聲：開</span>
+                  </>
+                ) : (
+                  <>
+                    <VolumeX className="h-3 w-3 text-slate-400" />
+                    <span>提醒聲：關</span>
+                  </>
+                )}
+              </button>
             </div>
             <span className="text-xs font-medium text-slate-500">
               共顯示{" "}
@@ -369,7 +584,7 @@ export function HomeTerminal({
           </div>
 
           {/* 金十風格即時快訊時間軸（含資料庫空白防呆與篩選空白提示） */}
-          {initialNews.length === 0 ? (
+          {newsList.length === 0 ? (
             <div className="mt-3 rounded-xl border border-slate-200 bg-white p-10 text-center">
               <Database className="mx-auto h-9 w-9 text-slate-400" />
               <p className="mt-3 text-sm font-bold text-[#0F172A]">
@@ -405,6 +620,7 @@ export function HomeTerminal({
               <ol className="relative space-y-4">
                 {filteredNews.map((news, index) => {
                   const isHighImportance = news.importance >= 4;
+                  const isNewlyArrived = recentNewIds.includes(news.id);
 
                   return (
                     <Fragment key={news.id}>
@@ -446,6 +662,12 @@ export function HomeTerminal({
                           {/* 星等 + 分類 + 來源 */}
                           <div className="flex flex-wrap items-center justify-between gap-2">
                             <div className="flex flex-wrap items-center gap-1.5">
+                              {isNewlyArrived ? (
+                                <span className="inline-flex items-center rounded bg-emerald-600 px-1.5 py-0.5 text-[10px] font-bold text-white">
+                                  新進
+                                </span>
+                              ) : null}
+
                               {isHighImportance ? (
                                 <span className="inline-flex items-center gap-1 rounded bg-[#DC2626] px-1.5 py-0.5 text-[10px] font-bold text-white">
                                   重點標紅 {news.importance}★
