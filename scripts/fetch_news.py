@@ -58,9 +58,9 @@ from config import (
 
 logger = configure_logging("fetch_news")
 
-# 硬性 TPM 煞車與每 30 分鐘精選上傳（聚焦影響台股產業鏈之政治財金新聞）
-MAX_CANDIDATES_FOR_AI = 15
-MAX_UPLOAD_PER_RUN = 6
+# 方案 A（盤中每 10 分鐘／離峰 30 分鐘／週末 60 分鐘）：單次送 12 則候選，精選最多 3 則上傳前端
+MAX_CANDIDATES_FOR_AI = 12
+MAX_UPLOAD_PER_RUN = 3
 MAX_SUMMARY_CHARS = 120
 MAX_NEWS_AGE_HOURS = 8
 EXISTING_TITLES_HOURS = 12
@@ -698,7 +698,9 @@ def main() -> int:
         est_tokens = int(total_chars * 0.65)
         api_calls = 1 if balanced else 0
 
-        print("\n=== [DRY-RUN] fetch_news.py 5分鐘精選1則模式統計 ===")
+        print(
+            f"\n=== [DRY-RUN] fetch_news.py 方案 A 精選模式統計（單次最多上傳 {MAX_UPLOAD_PER_RUN} 則）==="
+        )
         print(
             f"合計預過濾候選：{len(all_candidates)} 則 -> 送交 AI 評選候選池：{len(balanced)} 則 -> 嚴格精選上傳上限：{MAX_UPLOAD_PER_RUN} 則"
         )
@@ -732,7 +734,10 @@ def main() -> int:
     rewritten_items = rewrite_batch_with_gemini(unprocessed, recent_titles)
 
     if rewritten_items is None:
-        logger.warning("Gemini 模型鏈全數限流或失敗，啟動繁體中文規則降級寫入備援（最多 1 則）...")
+        logger.warning(
+            "Gemini 模型鏈全數限流或失敗，啟動繁體中文規則降級寫入備援（最多 %d 則）...",
+            MAX_UPLOAD_PER_RUN,
+        )
         fallback_rows = build_rule_based_fallback_rows(unprocessed)[:MAX_UPLOAD_PER_RUN]
         if not fallback_rows:
             logger.warning("降級備援無可寫入之繁體中文條目，結束本次執行。")

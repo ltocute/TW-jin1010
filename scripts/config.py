@@ -26,12 +26,22 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 load_dotenv(REPO_ROOT / ".env.local", override=False)
 load_dotenv(REPO_ROOT / ".env", override=False)
 
-# 核心常數與分層模型鏈（依真實配額分流，完全移除舊版 gemini-2.5-*）
-NEWS_MODEL_CHAIN: list[str] = ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite"]
-CALENDAR_MODEL_CHAIN: list[str] = ["gemini-3.1-flash-lite", "gemini-3.5-flash-lite"]
+# 核心常數與分層模型鏈（依 Google AI Studio 免費配額分流：高頻池 1,020 RPD / 報告旗艦池 80 RPD）
+NEWS_MODEL_CHAIN: list[str] = [
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
+    "gemini-2.5-flash-lite",
+]
+CALENDAR_MODEL_CHAIN: list[str] = [
+    "gemini-3.1-flash-lite",
+    "gemini-3.5-flash-lite",
+    "gemini-2.5-flash-lite",
+]
 REPORT_MODEL_CHAIN: list[str] = [
     "gemini-4-hydrogen",
     "gemini-3.8-flash",
+    "gemini-3.6-flash",
+    "gemini-3-flash",
     "gemini-3.5-flash-lite",
     "gemini-3.1-flash-lite",
 ]

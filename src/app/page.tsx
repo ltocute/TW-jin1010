@@ -19,7 +19,7 @@ export const revalidate = 60;
 
 export default async function HomePage() {
   const [newsList, events, reports] = await Promise.all([
-    getFlashNews({ limit: 50 }),
+    getFlashNews({ limit: 80 }),
     getEconomicEvents({ dateRange: "all" }),
     getDailyReports(4),
   ]);
