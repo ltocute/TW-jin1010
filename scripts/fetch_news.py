@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import calendar
+import concurrent.futures
 import hashlib
 import html
 import json
@@ -26,12 +27,13 @@ import re
 import sys
 import time
 import unicodedata
-from collections import OrderedDict
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Literal, Optional
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
+
+import requests
 
 try:
     import feedparser
@@ -41,15 +43,18 @@ except ImportError:
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from config import (
     COMPLIANCE_SYSTEM_RULE,
+    DEFAULT_HEADERS,
     GOV_INDUSTRY_KEYWORDS,
     NEWS_MODEL_CHAIN,
     NEWS_SOURCES,
+    REPO_ROOT,
     TW_BLUE_CHIP_CODES,
     TW_TZ,
     call_gemini_with_fallback,
     configure_logging,
     enforce_compliance_text,
     fetch_tw_mops_announcements,
+    get_source_tier,
     get_supabase_client,
     now_tw,
     parse_roc_datetime,
@@ -60,13 +65,17 @@ from config import (
 
 logger = configure_logging("fetch_news")
 
-# 方案 A（盤中每 10 分鐘／離峰 30 分鐘／週末 60 分鐘）：單次送 12 則候選，精選最多 3 則上傳前端
-MAX_CANDIDATES_FOR_AI = 12
-MAX_UPLOAD_PER_RUN = 3
+# Phase 1 效能與成本極限優化：本地預打分篩選 Top 6 送 AI、最多 5 則全數入庫（消除「寫 12 丟 9」75% Token 浪費）
+MAX_CANDIDATES_FOR_AI = 6
+MAX_UPLOAD_PER_RUN = 5
+MAX_PER_SOURCE_IN_BATCH = 2
 MAX_SUMMARY_CHARS = 120
 MAX_NEWS_AGE_HOURS = 8
 EXISTING_TITLES_HOURS = 12
 EXISTING_TITLES_LIMIT = 40
+RSS_MAX_WORKERS = 16
+RSS_MAX_BYTES = 65536  # 64 KB 串流截斷：完整保留各站最新 8~10 則，大幅節省頻寬與 XML 解析時間
+RSS_HTTP_CACHE_PATH = REPO_ROOT / ".cache" / "rss_http_cache.json"
 TWSE_PUNISH_URL = "https://www.twse.com.tw/rwd/zh/announcement/punish?response=json"
 
 # 第一段降噪：排除例行行政雜訊黑名單主旨
@@ -221,6 +230,8 @@ class RawNewsItem:
     market: str | None = None
     forced_importance: int | None = None
     forced_tags: tuple[str, ...] = ()
+    resonance_count: int = 1
+    priority_score: float = 0.0
 
 
 @dataclass
@@ -262,21 +273,13 @@ def _build_news_schemas():
             le=1.0,
             description="數值型情緒分數（-1.0 極偏空 ~ 0.0 中立 ~ +1.0 極偏多）",
         )
-        one_line_summary: str = Field(
-            default="",
-            description="40字內繁體中文一句話核心摘要（客觀陳述事實與產業連動）",
-        )
         stock_codes: list[str] = Field(
             default_factory=list,
             description="相關股票代號陣列（台股4碼如 '2330' 或美股代號如 'NVDA'）",
         )
         theme_tags: list[str] = Field(
             default_factory=list,
-            description="題材或政策標籤陣列，例如 ['先進封裝', 'AI伺服器', '關稅貿易']",
-        )
-        tags: list[str] = Field(
-            default_factory=list,
-            description="2~5個標準化台股4碼代號或關鍵字陣列，例如 ['2330', '費半', 'AI伺服器']",
+            description="2~4個題材或政策標籤陣列，例如 ['先進封裝', 'AI伺服器', '關稅貿易']",
         )
         category: Literal["us_market", "tw_stock", "macro", "mops", "industry"] = Field(
             description="分類：us_market / tw_stock / macro / mops / industry（政府政策新聞歸類為 macro）"
@@ -474,39 +477,174 @@ def parse_rss_published(entry: dict) -> str:
     return now_tw().isoformat(timespec="seconds")
 
 
-def fetch_rss_layers() -> tuple[list[RawNewsItem], list[SourceStat]]:
-    """抓取政府政策層、台灣財經媒體層與國際連動層所有 RSS（單源隔離防呆）"""
-    stats: list[SourceStat] = []
-    if feedparser is None:
-        logger.warning(
-            "未安裝 feedparser，略過 RSS 抓取（請執行 pip install -r scripts/requirements.txt）。"
-        )
-        for src in NEWS_SOURCES:
-            stats.append(SourceStat(src["layer"], src["name"], 0, 0, "no_feedparser"))
-        return [], stats
+def _load_http_cache() -> dict[str, dict[str, str]]:
+    if not RSS_HTTP_CACHE_PATH.exists():
+        return {}
+    try:
+        data = json.loads(RSS_HTTP_CACHE_PATH.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
 
-    items: list[RawNewsItem] = []
-    last_was_google_news = False
+
+def _save_http_cache(cache: dict[str, dict[str, str]]) -> None:
+    try:
+        RSS_HTTP_CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
+        RSS_HTTP_CACHE_PATH.write_text(
+            json.dumps(cache, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+    except Exception as exc:
+        logger.debug("寫入 RSS HTTP 304 快取失敗（略過）: %s", exc)
+
+
+def select_active_rss_sources(
+    tier_mode: str = "auto",
+    current: datetime | None = None,
+) -> list[dict[str, Any]]:
+    """
+    依時段分層挑選本輪要抓取的 RSS 來源：
+    - all   ：強制全量抓取（44 站）
+    - tier0 ：僅抓高頻即時突發源（12 站）
+    - auto  ：
+      * Tier 0（12 站）：每輪必抓
+      * Tier 1（18 站）：每 30 分鐘（分鐘落在 00~09 或 30~39）或週末抓取
+      * Tier 2（14 站）：每小時（分鐘 < 15）抓取；行政院院會僅週四台灣 11:00–18:59 抓取
+    """
+    if tier_mode == "all":
+        return list(NEWS_SOURCES)
+
+    now = (current or now_tw()).astimezone(TW_TZ)
+    is_weekend = now.weekday() >= 5
+    minute = now.minute
+    include_tier1 = tier_mode != "tier0" and (
+        is_weekend or minute < 10 or (30 <= minute < 40)
+    )
+    include_tier2 = tier_mode != "tier0" and (minute < 15)
+
+    active: list[dict[str, Any]] = []
     for src in NEWS_SOURCES:
         name = str(src["name"])
+        tier = get_source_tier(name)
+        if name == "行政院院會":
+            # 行政院院會每週四召開，平時下載高達 914 KB 卻 0 產出
+            if include_tier2 and now.weekday() == 3 and 11 <= now.hour <= 18:
+                active.append(src)
+            continue
+        if tier == 0:
+            active.append(src)
+        elif tier == 1 and include_tier1:
+            active.append(src)
+        elif tier == 2 and include_tier2:
+            active.append(src)
+    return active
+
+
+def should_fetch_mops(tier_mode: str, current: datetime) -> bool:
+    if tier_mode == "all":
+        return True
+    now = current.astimezone(TW_TZ)
+    is_weekday = now.weekday() < 5
+    # 平日台灣 07:30–19:00 盤前至盤後重訊高峰每輪必抓；其餘僅每小時檢查一次
+    if is_weekday and (7 <= now.hour <= 19):
+        return True
+    return now.minute < 15
+
+
+def should_fetch_punish(tier_mode: str, current: datetime) -> bool:
+    if tier_mode == "all":
+        return True
+    now = current.astimezone(TW_TZ)
+    # 證交所處置股僅平日收盤後約 17:30–19:30 公告，其餘時間 0 請求
+    return now.weekday() < 5 and 17 <= now.hour <= 20
+
+
+def fetch_rss_layers(
+    *,
+    tier_mode: str = "auto",
+    use_http_cache: bool = True,
+) -> tuple[list[RawNewsItem], list[SourceStat], dict[str, Any]]:
+    """
+    併發抓取分層 RSS 來源（ThreadPoolExecutor + 連線池 + 64KB 串流截斷 + HTTP 304 條件請求）。
+    回傳 (items, stats, perf_metrics)
+    """
+    t_start = time.perf_counter()
+    stats: list[SourceStat] = []
+    active_sources = select_active_rss_sources(tier_mode=tier_mode)
+    metrics: dict[str, Any] = {
+        "active_sources": len(active_sources),
+        "total_sources": len(NEWS_SOURCES),
+        "http_304": 0,
+        "total_bytes": 0,
+        "elapsed_sec": 0.0,
+    }
+
+    if feedparser is None:
+        logger.warning(
+            "未安裝 feedparser，略過 RSS 抓取（請執行 pip install -r scripts/requirements-news.txt）。"
+        )
+        for src in active_sources:
+            stats.append(SourceStat(src["layer"], src["name"], 0, 0, "no_feedparser"))
+        return [], stats, metrics
+
+    http_cache = _load_http_cache() if use_http_cache else {}
+    cache_dirty = False
+
+    session = requests.Session()
+    session.headers.update(DEFAULT_HEADERS)
+    adapter = requests.adapters.HTTPAdapter(
+        pool_connections=RSS_MAX_WORKERS + 4,
+        pool_maxsize=RSS_MAX_WORKERS + 4,
+    )
+    session.mount("https://", adapter)
+    session.mount("http://", adapter)
+
+    def _fetch_one(src: dict[str, Any]) -> tuple[list[RawNewsItem], SourceStat, int, bool, tuple[str, dict[str, str]] | None]:
+        name = str(src["name"])
         layer = str(src["layer"])
+        url = str(src["url"])
         require_gov_filter = bool(src.get("require_gov_filter", False))
         max_entries = int(src.get("max_entries", 10))
-        is_google_news = "news.google.com" in str(src["url"])
-        if is_google_news and last_was_google_news:
-            time.sleep(1.5)
-        last_was_google_news = is_google_news
 
-        resp = safe_http_get(src["url"], logger=logger, timeout=10)
-        if resp is None:
-            stats.append(SourceStat(layer, name, 0, 0, "http_error"))
-            continue
+        req_headers: dict[str, str] = {}
+        cached_meta = http_cache.get(url)
+        if cached_meta:
+            if cached_meta.get("etag"):
+                req_headers["If-None-Match"] = cached_meta["etag"]
+            if cached_meta.get("last_modified"):
+                req_headers["If-Modified-Since"] = cached_meta["last_modified"]
 
         try:
-            feed = feedparser.parse(resp.content)
+            with session.get(url, headers=req_headers, timeout=8, stream=True) as resp:
+                if resp.status_code == 304:
+                    return [], SourceStat(layer, name, 0, 0, "304"), 0, True, None
+                resp.raise_for_status()
+
+                chunks: list[bytes] = []
+                received = 0
+                for chunk in resp.iter_content(chunk_size=16384):
+                    if not chunk:
+                        continue
+                    chunks.append(chunk)
+                    received += len(chunk)
+                    if received >= RSS_MAX_BYTES:
+                        break
+                raw_bytes = b"".join(chunks)
+
+                new_cache_entry: tuple[str, dict[str, str]] | None = None
+                etag = (resp.headers.get("ETag") or "").strip()
+                last_mod = (resp.headers.get("Last-Modified") or "").strip()
+                if etag or last_mod:
+                    new_cache_entry = (url, {"etag": etag, "last_modified": last_mod})
+        except requests.RequestException as exc:
+            logger.warning("來源抓取失敗（略過不中斷） [%s] %s -> %s", name, url, exc)
+            return [], SourceStat(layer, name, 0, 0, "http_error"), 0, False, None
+
+        try:
+            feed = feedparser.parse(raw_bytes)
             entries = (feed.entries or [])[:max_entries]
             raw_count = len(entries)
-            kept_count = 0
+            kept_items: list[RawNewsItem] = []
 
             for entry in entries:
                 title = strip_html(str(entry.get("title", "")))
@@ -530,7 +668,7 @@ def fetch_rss_layers() -> tuple[list[RawNewsItem], list[SourceStat]]:
                     ("政策", name) if require_gov_filter else ()
                 )
 
-                items.append(
+                kept_items.append(
                     RawNewsItem(
                         hash_id=make_hash_id(link, title),
                         title=title,
@@ -543,21 +681,50 @@ def fetch_rss_layers() -> tuple[list[RawNewsItem], list[SourceStat]]:
                         forced_tags=forced_tags,
                     )
                 )
-                kept_count += 1
 
-            stats.append(SourceStat(layer, name, raw_count, kept_count, "ok"))
-            logger.info(
-                "RSS [%s/%s] 抓取=%d、預過濾保留=%d",
-                layer,
-                name,
-                raw_count,
-                kept_count,
+            return (
+                kept_items,
+                SourceStat(layer, name, raw_count, len(kept_items), "ok"),
+                received,
+                False,
+                new_cache_entry,
             )
         except Exception as exc:
             logger.warning("解析 RSS 失敗 [%s]（略過不中斷）: %s", name, exc)
-            stats.append(SourceStat(layer, name, 0, 0, "parse_error"))
+            return [], SourceStat(layer, name, 0, 0, "parse_error"), received, False, None
 
-    return items, stats
+    items: list[RawNewsItem] = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=RSS_MAX_WORKERS) as executor:
+        for kept_items, stat, nbytes, is_304, new_entry in executor.map(
+            _fetch_one, active_sources
+        ):
+            items.extend(kept_items)
+            stats.append(stat)
+            metrics["total_bytes"] += nbytes
+            if is_304:
+                metrics["http_304"] += 1
+            if new_entry is not None:
+                url_key, meta_val = new_entry
+                if http_cache.get(url_key) != meta_val:
+                    http_cache[url_key] = meta_val
+                    cache_dirty = True
+
+    session.close()
+    if use_http_cache and cache_dirty:
+        _save_http_cache(http_cache)
+
+    metrics["elapsed_sec"] = round(time.perf_counter() - t_start, 2)
+    logger.info(
+        "RSS 併發抓取完成（mode=%s｜啟用 %d/%d 站｜HTTP 304=%d｜流量 %.1f KB｜耗時 %.2fs｜預過濾保留=%d 則）",
+        tier_mode,
+        metrics["active_sources"],
+        metrics["total_sources"],
+        metrics["http_304"],
+        metrics["total_bytes"] / 1024.0,
+        metrics["elapsed_sec"],
+        len(items),
+    )
+    return items, stats, metrics
 
 
 def fetch_mops_items() -> tuple[list[RawNewsItem], list[SourceStat]]:
@@ -681,6 +848,55 @@ def fetch_twse_punish_item() -> tuple[list[RawNewsItem], SourceStat]:
     return [item], SourceStat("官方重訊與處置", "證交所處置股", len(rows), 1, "ok")
 
 
+def score_candidate_item(item: RawNewsItem, *, now: datetime | None = None) -> float:
+    """
+    本地優先度打分（零 AI 成本）：
+    - 跨來源共鳴度（越多媒體同時報導同一事件，代表事件越重大）
+    - 台股 30 檔權值股與美股科技核心命中
+    - 重大政策／總經／產業鏈關鍵字命中
+    - 時效衰減加權（越新分數越高）
+    """
+    text = f"{item.title} {item.summary}"
+    meta = extract_rule_based_metadata(text, base_stock_code=item.stock_code)
+
+    score = 0.0
+    # 1. 跨來源共鳴度（每多一家獨立來源報導 +4 分，最高 +12）
+    score += min(3, max(0, item.resonance_count - 1)) * 4.0
+
+    # 2. 藍籌／核心權值與美股關鍵個股命中
+    blue_chip_hits = sum(
+        1 for c in meta["stock_codes"] if c in TW_BLUE_CHIP_CODES or c in ("NVDA", "TSM", "MU", "AAPL", "AMD", "AVGO", "ASML")
+    )
+    score += min(3, blue_chip_hits) * 3.0
+
+    # 3. 產業題材／總經政策關鍵字
+    score += min(3, len(meta["theme_tags"])) * 1.5
+
+    # 4. 官方重訊與強制重要度加權
+    if item.layer == "官方重訊與處置":
+        score += 3.5
+    if item.forced_importance is not None and item.forced_importance >= 3:
+        score += 2.0
+
+    # 5. 時效加權（1 小時內 +2.5、3 小時內 +1.5、超過 6 小時 +0）
+    ref_now = (now or now_tw()).astimezone(TW_TZ)
+    try:
+        pub_dt = datetime.fromisoformat(item.published_at)
+        if pub_dt.tzinfo is None:
+            pub_dt = pub_dt.replace(tzinfo=TW_TZ)
+        age_hours = max(0.0, (ref_now - pub_dt.astimezone(TW_TZ)).total_seconds() / 3600.0)
+        if age_hours <= 1.0:
+            score += 2.5
+        elif age_hours <= 3.0:
+            score += 1.5
+        elif age_hours <= 6.0:
+            score += 0.5
+    except ValueError:
+        pass
+
+    return round(score, 2)
+
+
 def select_balanced_candidates(
     candidates: list[RawNewsItem],
     *,
@@ -690,67 +906,73 @@ def select_balanced_candidates(
     dedup_stats: dict[str, int] | None = None,
 ) -> list[RawNewsItem]:
     """
-    雙層去重（寫入與呼叫 AI 之前執行）：
+    雙層去重 + 跨來源共鳴度計算 + 本地優先度預打分（寫入與呼叫 AI 之前執行）：
     - 第一層：正規化網址 + 正規化標題 Hash 比對（DB 已存在或批次重複直接跳過）
-    - 第二層：Jaccard / Overlap / SimHash 與近期已抓取標題比對，過濾高重複轉載新聞
-    再依來源分桶以「輪流取樣 (Round-Robin)」選出最多 limit 則候選。
+    - 第二層：Jaccard / Overlap / SimHash 比對；若命中本批次已保留事件且來自不同來源，
+      累計 resonance_count（跨來源共鳴度）以提升真正重大突發事件排序！
+    - 預打分排序後選出 Top limit 則（單一來源最多 MAX_PER_SOURCE_IN_BATCH 則防洗版）。
     """
-    known_titles = list(existing_titles or [])
+    db_titles = list(existing_titles or [])
     unique_items: list[RawNewsItem] = []
+    unique_sources_per_item: list[set[str]] = []
     seen_hashes: set[str] = set()
     layer1_dupes = 0
     layer2_dupes = 0
+
     for item in candidates:
         if item.hash_id in existing_hashes or item.hash_id in seen_hashes:
             layer1_dupes += 1
             continue
-        matched_metric = None
-        for kt in known_titles:
-            metric = title_similarity_metrics(item.title, kt)
-            if metric["is_duplicate"]:
-                matched_metric = metric
-                break
-        if matched_metric is not None:
+
+        # 2a. 先比對資料庫近 12 小時已發佈標題（重複直接過濾）
+        if any(title_similarity_metrics(item.title, dt)["is_duplicate"] for dt in db_titles):
             layer2_dupes += 1
-            logger.debug(
-                "[第二層去重:%s] jaccard=%.2f overlap=%.2f hamming=%d | %s",
-                matched_metric["reason"],
-                matched_metric["jaccard"],
-                matched_metric["overlap"],
-                matched_metric["hamming"],
-                item.title[:50],
-            )
             continue
+
+        # 2b. 再比對本批次已收錄候選（若來自不同媒體，累計跨來源共鳴度！）
+        matched_idx: int | None = None
+        for idx, kept in enumerate(unique_items):
+            metric = title_similarity_metrics(item.title, kept.title)
+            if metric["is_duplicate"]:
+                matched_idx = idx
+                break
+        if matched_idx is not None:
+            layer2_dupes += 1
+            if item.source_name not in unique_sources_per_item[matched_idx]:
+                unique_sources_per_item[matched_idx].add(item.source_name)
+                unique_items[matched_idx].resonance_count += 1
+            continue
+
         seen_hashes.add(item.hash_id)
-        known_titles.append(item.title)
         unique_items.append(item)
+        unique_sources_per_item.append({item.source_name})
 
     if dedup_stats is not None:
         dedup_stats["layer1_hash_dupes"] = layer1_dupes
         dedup_stats["layer2_sim_dupes"] = layer2_dupes
         dedup_stats["unique_after_dedup"] = len(unique_items)
 
-    # 依來源分桶，每桶內依發佈時間由新到舊排序
-    buckets: OrderedDict[str, list[RawNewsItem]] = OrderedDict()
+    ref_now = now_tw()
     for item in unique_items:
-        buckets.setdefault(item.source_name, []).append(item)
-    for bucket in buckets.values():
-        bucket.sort(key=lambda x: x.published_at, reverse=True)
+        item.priority_score = score_candidate_item(item, now=ref_now)
+
+    # 依本地優先度由高到低、同分依時間由新到舊排序，並套用單一來源上限防洗版
+    unique_items.sort(
+        key=lambda x: (x.priority_score, x.published_at),
+        reverse=True,
+    )
 
     selected: list[RawNewsItem] = []
-    while len(selected) < limit and buckets:
-        empty_keys: list[str] = []
-        for src_name, bucket in buckets.items():
-            if len(selected) >= limit:
-                break
-            if bucket:
-                selected.append(bucket.pop(0))
-            if not bucket:
-                empty_keys.append(src_name)
-        for k in empty_keys:
-            buckets.pop(k, None)
+    source_counts: dict[str, int] = {}
+    for item in unique_items:
+        if len(selected) >= limit:
+            break
+        if source_counts.get(item.source_name, 0) >= MAX_PER_SOURCE_IN_BATCH:
+            continue
+        source_counts[item.source_name] = source_counts.get(item.source_name, 0) + 1
+        selected.append(item)
 
-    selected.sort(key=lambda x: x.published_at, reverse=True)
+    selected.sort(key=lambda x: (x.priority_score, x.published_at), reverse=True)
     return selected
 
 
@@ -806,12 +1028,10 @@ def build_batch_prompt(
 2. 政治、關稅、央行與政府部會新聞 category 設為 macro，tw_impact 必須明確點出受惠或受影響之台股產業鏈族群（嚴禁個股買賣建議）。
 3. source_name 保留精簡來源名稱（如 財訊、行政院、經濟部、鉅亨網、中央社、證交所、CNBC、Politico、BBC、Fed官方）。
 4. importance 1~5（重大總經／關稅制裁／權值劇烈波動／台積電重大消息才給 4~5）；僅 skip=false 且 importance>=4 產出英文 slug（{today_str}-short-keyword），其餘 null。
-5. 必填結構化欄位：
+5. 必填精簡結構化欄位（免重複輸出）：
    - stock_codes：相關股票代號陣列（台股 4 碼如 ['2330'] 或美股代號如 ['NVDA']）。
-   - theme_tags：題材或政策標籤陣列（如 ['先進封裝', 'AI伺服器', '關稅貿易']）。
-   - sentiment_score：-1.0 ~ +1.0 數值分數（利多 +0.3~+1.0、中立 -0.29~+0.29、利空 -1.0~-0.3）。
-   - one_line_summary：40 字內繁體中文一句話核心摘要。
-   - tags：2~5 個合併標籤（含股票代號與題材關鍵字）。"""
+   - theme_tags：2~4 個題材或政策標籤陣列（如 ['先進封裝', 'AI伺服器', '關稅貿易']）。
+   - sentiment_score：-1.0 ~ +1.0 數值分數（利多 +0.3~+1.0、中立 -0.29~+0.29、利空 -1.0~-0.3）。"""
 
     payload = {
         "existing_titles": existing_titles[:EXISTING_TITLES_LIMIT],
@@ -822,6 +1042,7 @@ def build_batch_prompt(
                 "src": item.source_name,
                 "cat": item.hint_category,
                 "code": item.stock_code,
+                "buzz": item.resonance_count,
                 "title": item.title[:80],
                 "summary": strip_html(item.summary)[:MAX_SUMMARY_CHARS],
             }
@@ -1076,7 +1297,7 @@ def backfill_pending_ai(supabase, limit: int = 8) -> int:
             continue
         target_row = pending_rows[rw.index]
         raw = raw_items[rw.index]
-        summary_text = (rw.one_line_summary or rw.content or raw.summary).strip()
+        summary_text = (rw.content or raw.summary).strip()
         payload = {
             "title": enforce_compliance_text((rw.title or raw.title).strip()),
             "content": enforce_compliance_text(summary_text),
@@ -1174,9 +1395,24 @@ def run_local_self_checks() -> bool:
     )
     assert len(selected) == 2, f"應保留 2 則不重複新聞，實際 {len(selected)}"
     assert d_stats["layer1_hash_dupes"] == 1 and d_stats["layer2_sim_dupes"] == 1
-    print(f"  [PASS] 候選池整合去重：4 -> {len(selected)} 則 (L1={d_stats['layer1_hash_dupes']}, L2={d_stats['layer2_sim_dupes']})")
+    assert selected[0].resonance_count == 2, f"跨媒體相同事件應累計共鳴度=2，實際 {selected[0].resonance_count}"
+    assert selected[0].priority_score > selected[1].priority_score, "高共鳴＋權值題材新聞分數應排第一"
+    print(
+        f"  [PASS] 候選池去重＋跨源共鳴預打分：4 -> {len(selected)} 則 "
+        f"(L1={d_stats['layer1_hash_dupes']}, L2={d_stats['layer2_sim_dupes']}, Top1共鳴={selected[0].resonance_count}, 分數={selected[0].priority_score})"
+    )
 
-    # 4. Batch Gemini 結構化 JSON 解析驗證
+    # 3b. 分層來源挑選驗證
+    tier0_sources = select_active_rss_sources(tier_mode="tier0")
+    all_tier_sources = select_active_rss_sources(tier_mode="all")
+    wed_sources = select_active_rss_sources(
+        tier_mode="auto", current=datetime(2026, 12, 23, 10, 5, tzinfo=TW_TZ)
+    )
+    assert len(tier0_sources) == 12 and len(all_tier_sources) == len(NEWS_SOURCES)
+    assert all(s["name"] != "行政院院會" for s in wed_sources), "非週四不應抓取行政院院會 (914KB)"
+    print(f"  [PASS] 分層來源挑選通過（Tier0={len(tier0_sources)} 站 / All={len(all_tier_sources)} 站 / 非週四排除行政院院會）")
+
+    # 4. Batch Gemini 精簡結構化 JSON 解析驗證
     BatchNewsResponse = _build_news_schemas()
     sample_json = json.dumps(
         {
@@ -1190,10 +1426,8 @@ def run_local_self_checks() -> bool:
                     "importance": 4,
                     "sentiment": "bullish",
                     "sentiment_score": 0.72,
-                    "one_line_summary": "GB200 出貨放量，台系 AI 伺服器供應鏈受市場關注。",
                     "stock_codes": ["2317", "2382", "NVDA"],
                     "theme_tags": ["AI伺服器", "先進封裝"],
-                    "tags": ["2317", "2382", "AI伺服器"],
                     "category": "industry",
                     "source_name": "鉅亨網",
                     "slug": "2026-12-22-gb200-tw-ai-servers",
@@ -1208,8 +1442,9 @@ def run_local_self_checks() -> bool:
     assert item0.stock_codes == ["2317", "2382", "NVDA"]
     assert item0.sentiment_score == 0.72
     assert "AI伺服器" in item0.theme_tags
-    assert item0.one_line_summary
-    print("  [PASS] Batch 結構化 JSON Schema 解析通過（含 stock_codes / theme_tags / sentiment_score / one_line_summary）")
+    merged_tags = _merge_structured_tags(item0, selected[0])
+    assert "2317" in merged_tags and "AI伺服器" in merged_tags
+    print("  [PASS] Batch 精簡結構化 JSON Schema 解析通過（含 stock_codes / theme_tags / sentiment_score 自動合併 tags）")
 
     # 5. 429 限流與超時模擬降級驗證（含 call_gemini_with_fallback 實測 + 規則式萃取 + pending_ai）
     from unittest.mock import MagicMock, patch
@@ -1273,6 +1508,12 @@ def main() -> int:
         help="搭配 --dry-run 使用，略過外部 RSS 請求僅執行離線自我檢查",
     )
     parser.add_argument(
+        "--tier",
+        choices=["auto", "all", "tier0"],
+        default="auto",
+        help="來源分層抓取模式（auto=依時段分層，all=全量 44 站，tier0=僅高頻 12 站）",
+    )
+    parser.add_argument(
         "--backfill-pending",
         action="store_true",
         help="僅執行 pending_ai 待補跑快訊之輕量回填（最多 1 次 Gemini Batch 呼叫）",
@@ -1288,10 +1529,21 @@ def main() -> int:
         run_local_self_checks()
         return 0
 
-    logger.info("開始執行四大情報層即時快訊抓取...")
-    rss_items, rss_stats = fetch_rss_layers()
-    mops_items, mops_stats = fetch_mops_items()
-    punish_items, punish_stat = fetch_twse_punish_item()
+    current = now_tw()
+    logger.info("開始執行四大情報層併發即時快訊抓取（tier=%s）...", args.tier)
+    rss_items, rss_stats, rss_metrics = fetch_rss_layers(
+        tier_mode=args.tier,
+        use_http_cache=not args.dry_run,
+    )
+    if should_fetch_mops(args.tier, current):
+        mops_items, mops_stats = fetch_mops_items()
+    else:
+        mops_items, mops_stats = [], []
+        logger.info("非重訊高頻時段，本輪略過 TWSE/TPEx MOPS 抓取。")
+    if should_fetch_punish(args.tier, current):
+        punish_items, punish_stat = fetch_twse_punish_item()
+    else:
+        punish_items, punish_stat = [], SourceStat("官方重訊與處置", "證交所處置股", 0, 0, "skipped_window")
 
     all_stats = rss_stats + mops_stats + [punish_stat]
     all_candidates = mops_items + punish_items + rss_items
@@ -1314,11 +1566,15 @@ def main() -> int:
         api_calls = 1 if balanced else 0
 
         print(
-            f"\n=== [DRY-RUN] fetch_news.py 方案 A 精選模式統計（單次最多上傳 {MAX_UPLOAD_PER_RUN} 則）==="
+            f"\n=== [DRY-RUN] fetch_news.py Phase 1 效能優化實測（tier={args.tier}｜送 AI 上限 {MAX_CANDIDATES_FOR_AI} / 上傳上限 {MAX_UPLOAD_PER_RUN}）==="
+        )
+        print(
+            f"RSS 併發耗時：{rss_metrics['elapsed_sec']}s | 啟用來源：{rss_metrics['active_sources']}/{rss_metrics['total_sources']} 站 | "
+            f"下載流量：{rss_metrics['total_bytes'] / 1024:.1f} KB | HTTP 304：{rss_metrics['http_304']}"
         )
         print(
             f"合計預過濾候選：{len(all_candidates)} 則 -> L1 Hash去重：{dedup_stats.get('layer1_hash_dupes', 0)} 則"
-            f" / L2 相似度去重：{dedup_stats.get('layer2_sim_dupes', 0)} 則 -> 送交 AI 候選池：{len(balanced)} 則"
+            f" / L2 相似度去重：{dedup_stats.get('layer2_sim_dupes', 0)} 則 -> 本地預打分 Top：{len(balanced)} 則"
         )
         print(
             f"【TPM 煞車實測】單次 Batch Prompt 字元數：{total_chars} 字元（預估 ~{est_tokens} Tokens）"
@@ -1328,7 +1584,8 @@ def main() -> int:
         )
         for idx, item in enumerate(balanced, start=1):
             print(
-                f"  {idx:02d}. [{item.layer}/{item.source_name}] {item.published_at[11:16]} | {item.title[:65]}"
+                f"  {idx:02d}. [分={item.priority_score:4.1f}|共鳴={item.resonance_count}] "
+                f"[{item.layer}/{item.source_name}] {item.published_at[11:16]} | {item.title[:60]}"
             )
         run_local_self_checks()
         return 0
@@ -1428,7 +1685,7 @@ def main() -> int:
             final_category = "macro"
 
         final_source = (rw.source_name or raw.source_name).strip() or raw.source_name
-        summary_body = (rw.content.strip() or rw.one_line_summary.strip() or raw.summary).strip()
+        summary_body = (rw.content.strip() or raw.summary).strip()
 
         rows_to_insert.append(
             {

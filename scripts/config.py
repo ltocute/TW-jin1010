@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import re
@@ -25,6 +26,16 @@ except ImportError:  # pragma: no cover
 REPO_ROOT = Path(__file__).resolve().parent.parent
 load_dotenv(REPO_ROOT / ".env.local", override=False)
 load_dotenv(REPO_ROOT / ".env", override=False)
+
+# 共用新聞來源與權值股清單（Single Source of Truth：與 Cloudflare Worker 共用 shared/news-sources.json）
+SHARED_NEWS_SOURCES_PATH = REPO_ROOT / "shared" / "news-sources.json"
+
+
+def _load_shared_news_config() -> dict[str, Any]:
+    return json.loads(SHARED_NEWS_SOURCES_PATH.read_text(encoding="utf-8"))
+
+
+_SHARED_NEWS_CFG = _load_shared_news_config()
 
 # 核心常數與分層模型鏈（依 Google AI Studio 免費配額分流：高頻池 1,020 RPD / 報告旗艦池 80 RPD）
 NEWS_MODEL_CHAIN: list[str] = [
@@ -52,39 +63,8 @@ TW_TZ = timezone(timedelta(hours=8))
 TWSE_MOPS_URL = "https://openapi.twse.com.tw/v1/opendata/t187ap04_L"
 TPEX_MOPS_URL = "https://www.tpex.org.tw/openapi/v1/mopsfin_t187ap04_O"
 
-# 30 檔台股高連動權值股與熱門指標股代號清單（供重要度加權與重訊／法說會過濾）
-TW_BLUE_CHIP_CODES: set[str] = {
-    "2330",  # 台積電
-    "2317",  # 鴻海
-    "2454",  # 聯發科
-    "2382",  # 廣達
-    "2308",  # 台達電
-    "3231",  # 緯創
-    "6669",  # 緯穎
-    "3008",  # 大立光
-    "2303",  # 聯電
-    "3711",  # 日月光投控
-    "2603",  # 長榮
-    "2609",  # 陽明
-    "2615",  # 萬海
-    "2881",  # 富邦金
-    "2882",  # 國泰金
-    "2891",  # 中信金
-    "2886",  # 兆豐金
-    "2412",  # 中華電
-    "3017",  # 奇鋐
-    "2357",  # 華碩
-    "2376",  # 技嘉
-    "2379",  # 瑞昱
-    "2345",  # 智邦
-    "3034",  # 聯詠
-    "3037",  # 欣興
-    "3661",  # 世芯-KY
-    "2408",  # 南亞科
-    "8299",  # 群聯（上櫃）
-    "5347",  # 世界先進（上櫃）
-    "6488",  # 環球晶（上櫃）
-}
+# 30 檔台股高連動權值股與熱門指標股代號清單（由 shared/news-sources.json 統一維護）
+TW_BLUE_CHIP_CODES: set[str] = set(_SHARED_NEWS_CFG["tw_blue_chip_codes"])
 
 # 美股關鍵科技股財報追蹤清單（高度連動台股半導體、AI 伺服器、記憶體與蘋概族群）
 # 合規護欄：僅描述客觀供應鏈關聯與市場觀察焦點，嚴禁任何買賣建議
@@ -168,432 +148,20 @@ US_TECH_WATCHLIST: dict[str, dict[str, Any]] = {
 
 US_TECH_CORE_FALLBACK: tuple[str, ...] = ("TSM", "NVDA", "AAPL", "MU", "AMD", "AVGO")
 
-# 政府部會與政治新聞白名單：標題或摘要須命中至少一詞才保留（濾除純娛樂／地方瑣事，保留會影響台股產業鏈之政治財經事件）
-GOV_INDUSTRY_KEYWORDS: tuple[str, ...] = (
-    "半導體",
-    "晶片",
-    "AI",
-    "算力",
-    "電價",
-    "電力",
-    "核電",
-    "能源",
-    "綠能",
-    "重電",
-    "儲能",
-    "軍工",
-    "國防",
-    "軍售",
-    "無人機",
-    "關稅",
-    "制裁",
-    "出口管制",
-    "匯率",
-    "減稅",
-    "預算",
-    "當沖",
-    "ETF",
-    "房市",
-    "信用管制",
-    "投資台灣",
-    "國發基金",
-    "外銷訂單",
-    "工業生產",
-    "出口",
-    "貿易",
-    "生技",
-    "航運",
-    "補貼",
-    "供應鏈",
-    "台海",
-    "兩岸",
-    "美債",
-    "聯準會",
-    "央行",
-    "科技",
-    "經濟",
-    "金融",
-    "股市",
-    "tariff",
-    "sanction",
-    "export control",
-    "chip",
-    "semiconductor",
-    "taiwan",
-    "china",
-    "trade",
-    "fed",
-    "treasury",
-    "defense",
-    "energy",
-    "nvidia",
-    "tsmc",
-    "rate",
-    "inflation",
-    "economy",
-)
+# 政府部會與政治新聞白名單（由 shared/news-sources.json 統一維護）
+GOV_INDUSTRY_KEYWORDS: tuple[str, ...] = tuple(_SHARED_NEWS_CFG["gov_industry_keywords"])
 
-# 四大情報層多來源 RSS 設定（政府政策層、台灣財經媒體層、國際連動層；另搭配官方重訊與處置股 JSON 層）
-# 註：資料庫 flash_news.category 允許值為 us_market | tw_stock | macro | mops | industry，
-# 政府政策新聞統一歸類於 macro 並搭配「政策／行政院／經濟部」標籤呈現。
-NEWS_SOURCES: list[dict[str, Any]] = [
-    # 1. 政府政策層 (category='macro', 需通過 GOV_INDUSTRY_KEYWORDS 預過濾)
-    {
-        "name": "行政院",
-        "layer": "政府政策",
-        "url": "https://www.ey.gov.tw/RSS_Content.aspx?ModuleType=3",
-        "hint_category": "macro",
-        "require_gov_filter": True,
-        "max_entries": 12,
-    },
-    {
-        "name": "行政院院會",
-        "layer": "政府政策",
-        "url": "https://www.ey.gov.tw/RSS_Content.aspx?ModuleType=6",
-        "hint_category": "macro",
-        "require_gov_filter": True,
-        "max_entries": 10,
-    },
-    {
-        "name": "經濟部",
-        "layer": "政府政策",
-        "url": "https://www.moea.gov.tw/MNS/populace/news/NewsRSSdetail.aspx?Kind=1",
-        "hint_category": "macro",
-        "require_gov_filter": True,
-        "max_entries": 12,
-    },
-    {
-        "name": "財經部會",
-        "layer": "政府政策",
-        "url": "https://news.google.com/rss/search?q=(site:fsc.gov.tw+OR+site:ndc.gov.tw+OR+site:mof.gov.tw)+when:12h&hl=zh-TW&gl=TW&ceid=TW:zh-Hant",
-        "hint_category": "macro",
-        "require_gov_filter": True,
-        "max_entries": 10,
-    },
-    {
-        "name": "中央社政治",
-        "layer": "政府政策",
-        "url": "https://feeds.feedburner.com/rsscna/politics",
-        "hint_category": "macro",
-        "require_gov_filter": True,
-        "max_entries": 10,
-    },
-    {
-        "name": "中央社兩岸",
-        "layer": "政府政策",
-        "url": "https://feeds.feedburner.com/rsscna/mainland",
-        "hint_category": "macro",
-        "require_gov_filter": True,
-        "max_entries": 10,
-    },
-    {
-        "name": "自由政治",
-        "layer": "政府政策",
-        "url": "https://news.ltn.com.tw/rss/politics.xml",
-        "hint_category": "macro",
-        "require_gov_filter": True,
-        "max_entries": 10,
-    },
-    # 2. 台灣財經媒體層 (category='tw_stock' / 'industry')
-    {
-        "name": "財訊",
-        "layer": "台灣財經媒體",
-        "url": "https://news.google.com/rss/search?q=site:wealth.com.tw+when:8h&hl=zh-TW&gl=TW&ceid=TW:zh-Hant",
-        "hint_category": "industry",
-        "require_gov_filter": False,
-        "max_entries": 8,
-    },
-    {
-        "name": "鉅亨網",
-        "layer": "台灣財經媒體",
-        "url": "https://news.cnyes.com/rss/v1/news/category/headline",
-        "hint_category": "tw_stock",
-        "require_gov_filter": False,
-        "max_entries": 8,
-    },
-    {
-        "name": "鉅亨網台股",
-        "layer": "台灣財經媒體",
-        "url": "https://news.cnyes.com/rss/v1/news/category/tw_stock",
-        "hint_category": "tw_stock",
-        "require_gov_filter": False,
-        "max_entries": 8,
-    },
-    {
-        "name": "中央社",
-        "layer": "台灣財經媒體",
-        "url": "https://feeds.feedburner.com/rsscna/finance",
-        "hint_category": "tw_stock",
-        "require_gov_filter": False,
-        "max_entries": 8,
-    },
-    {
-        "name": "Yahoo台股",
-        "layer": "台灣財經媒體",
-        "url": "https://tw.stock.yahoo.com/rss?category=tw-market",
-        "hint_category": "tw_stock",
-        "require_gov_filter": False,
-        "max_entries": 8,
-    },
-    {
-        "name": "Yahoo美股",
-        "layer": "台灣財經媒體",
-        "url": "https://tw.stock.yahoo.com/rss?category=intl-markets",
-        "hint_category": "us_market",
-        "require_gov_filter": False,
-        "max_entries": 8,
-    },
-    {
-        "name": "科技新報",
-        "layer": "台灣財經媒體",
-        "url": "https://technews.tw/feed/",
-        "hint_category": "industry",
-        "require_gov_filter": False,
-        "max_entries": 8,
-    },
-    {
-        "name": "自由財經",
-        "layer": "台灣財經媒體",
-        "url": "https://news.ltn.com.tw/rss/business.xml",
-        "hint_category": "tw_stock",
-        "require_gov_filter": False,
-        "max_entries": 8,
-    },
-    {
-        "name": "台股精選媒體",
-        "layer": "台灣財經媒體",
-        "url": "https://news.google.com/rss/search?q=(site:money.udn.com+OR+site:ctee.com.tw+OR+site:technews.tw)+(台股+OR+台積電+OR+AI+OR+半導體+OR+外資)+when:6h&hl=zh-TW&gl=TW&ceid=TW:zh-Hant",
-        "hint_category": "tw_stock",
-        "require_gov_filter": False,
-        "max_entries": 10,
-    },
-    # 3. 國際連動層 (category='us_market' / 'macro')
-    {
-        "name": "Fed官方",
-        "layer": "國際連動",
-        "url": "https://www.federalreserve.gov/feeds/press_all.xml",
-        "hint_category": "macro",
-        "require_gov_filter": False,
-        "max_entries": 6,
-    },
-    {
-        "name": "CNBC Finance",
-        "layer": "國際連動",
-        "url": "https://search.cnbc.com/rs/search/combinedcms/view.xml?partnerId=wrss01&id=10000664",
-        "hint_category": "us_market",
-        "require_gov_filter": False,
-        "max_entries": 6,
-    },
-    {
-        "name": "CNBC Tech",
-        "layer": "國際連動",
-        "url": "https://search.cnbc.com/rs/search/combinedcms/view.xml?partnerId=wrss01&id=19854910",
-        "hint_category": "us_market",
-        "require_gov_filter": False,
-        "max_entries": 6,
-    },
-    {
-        "name": "CNBC Economy",
-        "layer": "國際連動",
-        "url": "https://search.cnbc.com/rs/search/combinedcms/view.xml?partnerId=wrss01&id=20910258",
-        "hint_category": "macro",
-        "require_gov_filter": False,
-        "max_entries": 6,
-    },
-    {
-        "name": "MarketWatch",
-        "layer": "國際連動",
-        "url": "https://feeds.content.dowjones.io/public/rss/mw_realtimeheadlines",
-        "hint_category": "us_market",
-        "require_gov_filter": False,
-        "max_entries": 8,
-    },
-    {
-        "name": "SeekingAlpha",
-        "layer": "國際連動",
-        "url": "https://seekingalpha.com/market_currents.xml",
-        "hint_category": "us_market",
-        "require_gov_filter": False,
-        "max_entries": 7,
-    },
-    {
-        "name": "Investing股市",
-        "layer": "國際連動",
-        "url": "https://www.investing.com/rss/news_25.rss",
-        "hint_category": "us_market",
-        "require_gov_filter": False,
-        "max_entries": 6,
-    },
-    {
-        "name": "Investing經濟",
-        "layer": "國際連動",
-        "url": "https://www.investing.com/rss/news_14.rss",
-        "hint_category": "macro",
-        "require_gov_filter": False,
-        "max_entries": 6,
-    },
-    {
-        "name": "國際半導體總經",
-        "layer": "國際連動",
-        "url": "https://news.google.com/rss/search?q=(TSMC+OR+NVIDIA+OR+Micron+OR+ASML+OR+%22Federal+Reserve%22)+when:6h&hl=en-US&gl=US&ceid=US:en",
-        "hint_category": "us_market",
-        "require_gov_filter": False,
-        "max_entries": 8,
-    },
-    {
-        "name": "CNBC政治",
-        "layer": "國際連動",
-        "url": "https://search.cnbc.com/rs/search/combinedcms/view.xml?partnerId=wrss01&id=10000113",
-        "hint_category": "macro",
-        "require_gov_filter": True,
-        "max_entries": 8,
-    },
-    {
-        "name": "CNBC國際",
-        "layer": "國際連動",
-        "url": "https://search.cnbc.com/rs/search/combinedcms/view.xml?partnerId=wrss01&id=100727362",
-        "hint_category": "macro",
-        "require_gov_filter": True,
-        "max_entries": 8,
-    },
-    {
-        "name": "Politico經濟",
-        "layer": "國際連動",
-        "url": "https://rss.politico.com/economy.xml",
-        "hint_category": "macro",
-        "require_gov_filter": False,
-        "max_entries": 6,
-    },
-    {
-        "name": "Politico國會",
-        "layer": "國際連動",
-        "url": "https://rss.politico.com/congress.xml",
-        "hint_category": "macro",
-        "require_gov_filter": True,
-        "max_entries": 8,
-    },
-    {
-        "name": "BBC商業",
-        "layer": "國際連動",
-        "url": "https://feeds.bbci.co.uk/news/business/rss.xml",
-        "hint_category": "macro",
-        "require_gov_filter": True,
-        "max_entries": 8,
-    },
-    {
-        "name": "中央社國際",
-        "layer": "國際連動",
-        "url": "https://feeds.feedburner.com/rsscna/intworld",
-        "hint_category": "macro",
-        "require_gov_filter": True,
-        "max_entries": 8,
-    },
-    {
-        "name": "美國關稅貿易",
-        "layer": "國際連動",
-        "url": "https://news.google.com/rss/search?q=(tariff+OR+sanctions+OR+Taiwan+OR+chips+OR+Trump+OR+%22White+House%22)+when:8h&hl=en-US&gl=US&ceid=US:en",
-        "hint_category": "macro",
-        "require_gov_filter": False,
-        "max_entries": 8,
-    },
-    # 參考 ntamero/globalpulse 精選實測通過 (HTTP 200) 之國際政經、亞太供應鏈、矽谷科技與國防軍工來源
-    {
-        "name": "FT金融時報",
-        "layer": "國際連動",
-        "url": "https://www.ft.com/rss/home",
-        "hint_category": "macro",
-        "require_gov_filter": True,
-        "max_entries": 8,
-    },
-    {
-        "name": "SEC官方",
-        "layer": "國際連動",
-        "url": "https://www.sec.gov/news/pressreleases.rss",
-        "hint_category": "macro",
-        "require_gov_filter": True,
-        "max_entries": 6,
-    },
-    {
-        "name": "BBC亞洲",
-        "layer": "國際連動",
-        "url": "https://feeds.bbci.co.uk/news/world/asia/rss.xml",
-        "hint_category": "macro",
-        "require_gov_filter": True,
-        "max_entries": 8,
-    },
-    {
-        "name": "CNA亞洲",
-        "layer": "國際連動",
-        "url": "https://www.channelnewsasia.com/api/v1/rss-outbound-feed?_format=xml",
-        "hint_category": "macro",
-        "require_gov_filter": True,
-        "max_entries": 8,
-    },
-    {
-        "name": "TheDiplomat亞太",
-        "layer": "國際連動",
-        "url": "https://thediplomat.com/feed/",
-        "hint_category": "macro",
-        "require_gov_filter": True,
-        "max_entries": 8,
-    },
-    {
-        "name": "TechMeme",
-        "layer": "國際連動",
-        "url": "https://www.techmeme.com/feed.xml",
-        "hint_category": "us_market",
-        "require_gov_filter": False,
-        "max_entries": 8,
-    },
-    {
-        "name": "ArsTechnica",
-        "layer": "國際連動",
-        "url": "https://feeds.arstechnica.com/arstechnica/technology-lab",
-        "hint_category": "industry",
-        "require_gov_filter": True,
-        "max_entries": 6,
-    },
-    {
-        "name": "DefenseOne",
-        "layer": "國際連動",
-        "url": "https://www.defenseone.com/rss/all/",
-        "hint_category": "industry",
-        "require_gov_filter": True,
-        "max_entries": 6,
-    },
-    {
-        "name": "BreakingDefense",
-        "layer": "國際連動",
-        "url": "https://breakingdefense.com/feed/",
-        "hint_category": "industry",
-        "require_gov_filter": True,
-        "max_entries": 6,
-    },
-    {
-        "name": "Reuters市場",
-        "layer": "國際連動",
-        "url": "https://news.google.com/rss/search?q=site:reuters.com+(markets+OR+stocks+OR+chips+OR+tariff)+when:8h&hl=en-US&gl=US&ceid=US:en",
-        "hint_category": "us_market",
-        "require_gov_filter": False,
-        "max_entries": 8,
-    },
-    {
-        "name": "Nikkei亞洲",
-        "layer": "國際連動",
-        "url": "https://news.google.com/rss/search?q=site:asia.nikkei.com+when:12h&hl=en-US&gl=US&ceid=US:en",
-        "hint_category": "industry",
-        "require_gov_filter": False,
-        "max_entries": 8,
-    },
-    {
-        "name": "Bloomberg市場",
-        "layer": "國際連動",
-        "url": "https://news.google.com/rss/search?q=site:bloomberg.com+(markets+OR+chips+OR+Fed+OR+Taiwan)+when:8h&hl=en-US&gl=US&ceid=US:en",
-        "hint_category": "us_market",
-        "require_gov_filter": False,
-        "max_entries": 8,
-    },
-]
+# 四大情報層多來源 RSS 設定與分層（由 shared/news-sources.json 統一維護，與 Cloudflare Worker 共用）
+NEWS_SOURCES: list[dict[str, Any]] = list(_SHARED_NEWS_CFG["news_sources"])
+
+SOURCE_TIER_MAP: dict[str, int] = {
+    str(src["name"]): int(src.get("tier", 1)) for src in NEWS_SOURCES
+}
+
+
+def get_source_tier(source_name: str) -> int:
+    """回傳新聞來源分層（預設 Tier 1）"""
+    return SOURCE_TIER_MAP.get(source_name, 1)
 
 DEFAULT_HEADERS = {
     "User-Agent": (
@@ -1054,11 +622,14 @@ def enforce_compliance_text(text: str | None) -> str | None:
     return result
 
 
-def warm_vercel_cache(logger: logging.Logger, paths: tuple[str, ...] = ("/",)) -> None:
+def warm_vercel_cache(
+    logger: logging.Logger,
+    paths: tuple[str, ...] = ("/", "/feed.xml", "/llms-full.txt"),
+) -> None:
     """
-    寫入 Supabase 後主動對 Vercel 正式站發送兩次輕量 GET（間隔 3 秒）：
-    第 1 次觸發 ISR Stale-While-Revalidate 背景重建，第 2 次確認邊緣節點已暖機為最新 HTML，
-    讓網頁前端在每次排程結束後立刻看到最新新聞與綜合報告。
+    寫入 Supabase 後刷新 Vercel ISR 快取：
+    - 優先使用 On-Demand Revalidate（POST /api/revalidate + REVALIDATE_SECRET），耗時 <150ms、零 sleep
+    - 若尚未設定 REVALIDATE_SECRET，自動安全降級為原本的輕量 GET 暖機（維持向下相容）
     """
     site_url = (
         os.environ.get("NEXT_PUBLIC_SITE_URL") or "https://tw-jin1010.vercel.app"
@@ -1066,7 +637,34 @@ def warm_vercel_cache(logger: logging.Logger, paths: tuple[str, ...] = ("/",)) -
     if not site_url.startswith("http"):
         return
 
-    for path in paths:
+    revalidate_secret = os.environ.get("REVALIDATE_SECRET", "").strip()
+    if revalidate_secret:
+        try:
+            resp = requests.post(
+                f"{site_url}/api/revalidate",
+                headers={
+                    "Authorization": f"Bearer {revalidate_secret}",
+                    "Content-Type": "application/json",
+                },
+                json={"paths": list(paths)},
+                timeout=8,
+            )
+            if 200 <= resp.status_code < 300:
+                logger.info(
+                    "已透過 On-Demand Revalidate 即時刷新 Vercel 快取：%s (HTTP %d)",
+                    list(paths),
+                    resp.status_code,
+                )
+                return
+            logger.warning(
+                "On-Demand Revalidate 回傳 HTTP %d（降級使用 GET 暖機）: %s",
+                resp.status_code,
+                resp.text[:160],
+            )
+        except requests.RequestException as exc:
+            logger.warning("On-Demand Revalidate 連線失敗（降級使用 GET 暖機）: %s", exc)
+
+    for path in paths[:1]:
         url = f"{site_url}{path}"
         resp1 = safe_http_get(url, logger=logger, timeout=10)
         if resp1 is None:

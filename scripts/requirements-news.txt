@@ -1,0 +1,8 @@
+# 輕量新聞同步專用依賴（排除 yfinance / pandas / numpy / curl_cffi，大幅縮短 GitHub Actions 啟動與安裝時間）
+supabase>=2.10.0,<3.0.0
+google-genai>=1.5.0,<2.0.0
+feedparser>=6.0.11,<7.0.0
+requests>=2.32.3,<3.0.0
+python-dotenv>=1.0.1,<2.0.0
+pydantic>=2.10.0,<3.0.0
+tzdata>=2024.1

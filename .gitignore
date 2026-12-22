@@ -17,6 +17,7 @@
 *.tmp
 tmp/
 .pytest_cache/
+.cache/
 
 # debug
 npm-debug.log*

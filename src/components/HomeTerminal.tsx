@@ -110,6 +110,8 @@ export function HomeTerminal({
   const router = useRouter();
   const [isRefreshing, startRefreshTransition] = useTransition();
   const [newsList, setNewsList] = useState<FlashNews[]>(initialNews);
+  const [eventsList, setEventsList] = useState<EconomicEvent[]>(events);
+  const [reportsList, setReportsList] = useState<DailyReport[]>(reports);
   const [autoSync, setAutoSync] = useState(true);
   const [countdown, setCountdown] = useState(60);
   const [soundEnabled, setSoundEnabled] = useState(true);
@@ -188,7 +190,7 @@ export function HomeTerminal({
     }, 20000);
   }, []);
 
-  // 當 router.refresh() 帶入最新 SSR initialNews 時，合併更新並偵測是否有新進新聞
+  // 同步外部 SSR props（手動刷新或 ISR 更新時安全合併，避免舊快取洗掉 Realtime 剛推播的新快訊）
   useEffect(() => {
     const newlyArrived = initialNews.filter(
       (item) => !seenIdsRef.current.has(item.id)
@@ -199,8 +201,27 @@ export function HomeTerminal({
       }
       markNewArrival(newlyArrived);
     }
-    setNewsList(initialNews);
+    setNewsList((prev) => {
+      const byId = new Map<string, FlashNews>();
+      for (const item of prev) byId.set(item.id, item);
+      for (const item of initialNews) byId.set(item.id, item);
+      return Array.from(byId.values())
+        .sort(
+          (a, b) =>
+            new Date(b.published_at).getTime() -
+            new Date(a.published_at).getTime()
+        )
+        .slice(0, 80);
+    });
   }, [initialNews, markNewArrival]);
+
+  useEffect(() => {
+    setEventsList(events);
+  }, [events]);
+
+  useEffect(() => {
+    setReportsList(reports);
+  }, [reports]);
 
   const triggerRefresh = useCallback(() => {
     setCountdown(60);
@@ -209,7 +230,7 @@ export function HomeTerminal({
     });
   }, [router]);
 
-  // Supabase Realtime 即時訂閱：後端寫入新聞／指標／日曆／報告時，前端秒級自動更新並響鈴
+  // Supabase Realtime 即時訂閱：直接以 payload 更新 React state，零額外 Vercel RSC／Supabase 查詢
   useEffect(() => {
     if (!isConfigured || !autoSync) {
       setIsRealtimeLive(false);
@@ -218,19 +239,6 @@ export function HomeTerminal({
 
     const client = getBrowserSupabaseClient();
     if (!client) return;
-
-    let refreshTimer: number | null = null;
-    const scheduleServerRefresh = () => {
-      if (refreshTimer !== null) {
-        window.clearTimeout(refreshTimer);
-      }
-      refreshTimer = window.setTimeout(() => {
-        setCountdown(60);
-        startRefreshTransition(() => {
-          router.refresh();
-        });
-      }, 1500);
-    };
 
     const channel = client
       .channel("tw-jin10-realtime-live")
@@ -252,41 +260,89 @@ export function HomeTerminal({
               return [normalized, ...prev].slice(0, 80);
             });
             markNewArrival([normalized]);
-            scheduleServerRefresh();
           }
         }
       )
       .on(
         "postgres_changes",
-        { event: "*", schema: "public", table: "market_tickers" },
-        scheduleServerRefresh
+        { event: "UPDATE", schema: "public", table: "flash_news" },
+        (payload) => {
+          const updated = payload.new as FlashNews;
+          if (!updated || !updated.id) return;
+          const normalized: FlashNews = {
+            ...updated,
+            tags: Array.isArray(updated.tags) ? updated.tags : [],
+          };
+          setNewsList((prev) =>
+            prev.map((n) => (n.id === normalized.id ? normalized : n))
+          );
+        }
       )
       .on(
         "postgres_changes",
         { event: "*", schema: "public", table: "economic_events" },
-        scheduleServerRefresh
+        (payload) => {
+          const row = payload.new as EconomicEvent | undefined;
+          if (!row || !row.id) return;
+          setEventsList((prev) => {
+            const exists = prev.some((e) => e.id === row.id);
+            const next = exists
+              ? prev.map((e) => (e.id === row.id ? row : e))
+              : [...prev, row];
+            return [...next].sort(
+              (a, b) =>
+                new Date(a.event_time).getTime() -
+                new Date(b.event_time).getTime()
+            );
+          });
+        }
       )
       .on(
         "postgres_changes",
         { event: "*", schema: "public", table: "daily_reports" },
-        scheduleServerRefresh
+        (payload) => {
+          const row = payload.new as Partial<DailyReport> | undefined;
+          if (!row || !row.id || !row.slug) return;
+          const normalized: DailyReport = {
+            id: String(row.id),
+            slug: String(row.slug),
+            report_type:
+              row.report_type === "pre_market" ? "pre_market" : "post_market",
+            title: String(row.title ?? ""),
+            summary_bullets: Array.isArray(row.summary_bullets)
+              ? row.summary_bullets.map(String)
+              : [],
+            content_md: String(row.content_md ?? ""),
+            published_at: String(row.published_at ?? new Date().toISOString()),
+          };
+          setReportsList((prev) => {
+            const exists = prev.some((r) => r.id === normalized.id);
+            const next = exists
+              ? prev.map((r) => (r.id === normalized.id ? normalized : r))
+              : [normalized, ...prev];
+            return [...next]
+              .sort(
+                (a, b) =>
+                  new Date(b.published_at).getTime() -
+                  new Date(a.published_at).getTime()
+              )
+              .slice(0, 4);
+          });
+        }
       )
       .subscribe((status) => {
         setIsRealtimeLive(status === "SUBSCRIBED");
       });
 
     return () => {
-      if (refreshTimer !== null) {
-        window.clearTimeout(refreshTimer);
-      }
       setIsRealtimeLive(false);
       client.removeChannel(channel);
     };
-  }, [isConfigured, autoSync, markNewArrival, router]);
+  }, [isConfigured, autoSync, markNewArrival]);
 
-  // 雙重保險：分頁可見且開啟自動同步時，每 60 秒背景呼叫 router.refresh() 同步最新指標、快訊與日曆
+  // 僅在 Realtime 未連線時啟用 60 秒備援輪詢；Realtime 連線中零額外伺服器輪詢
   useEffect(() => {
-    if (!autoSync) return;
+    if (!autoSync || isRealtimeLive) return;
     const timer = window.setInterval(() => {
       if (document.visibilityState !== "visible") return;
       setCountdown((prev) => {
@@ -300,7 +356,7 @@ export function HomeTerminal({
       });
     }, 1000);
     return () => window.clearInterval(timer);
-  }, [autoSync, router]);
+  }, [autoSync, isRealtimeLive, router]);
 
   // 統計熱門連動標籤（依出現次數排序，取前 12 個）
   const popularTags = useMemo(() => {
@@ -525,9 +581,11 @@ export function HomeTerminal({
                   <span>
                     {isRefreshing
                       ? "同步中..."
-                      : autoSync
-                        ? `${countdown}s 自動同步`
-                        : "已暫停同步"}
+                      : !autoSync
+                        ? "已暫停同步"
+                        : isRealtimeLive
+                          ? "即時推送中"
+                          : `${countdown}s 備援同步`}
                   </span>
                 </button>
                 <span className="text-slate-300">|</span>
@@ -832,10 +890,10 @@ export function HomeTerminal({
         {/* ================================================================ */}
         <aside className="space-y-5 lg:col-span-4">
           {/* 1. 今日重要財經日曆卡片 */}
-          <TodayCalendarCard events={events} todayKey={todayKey} />
+          <TodayCalendarCard events={eventsList} todayKey={todayKey} />
 
           {/* 2. 每 6 小時台美政治財金綜合報告卡片 */}
-          {reports.length > 0 ? (
+          {reportsList.length > 0 ? (
             <section
               aria-label="每 6 小時綜合報告"
               className="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-2xs"
@@ -850,7 +908,7 @@ export function HomeTerminal({
                 <span className="text-[11px] text-slate-500">每 6H 自動生成</span>
               </div>
               <ul className="divide-y divide-slate-100 p-2">
-                {reports.map((report) => {
+                {reportsList.map((report) => {
                   const isComprehensive = report.slug.includes("comprehensive");
                   const badgeText = isComprehensive
                     ? "6H 綜合報告"

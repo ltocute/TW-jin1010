@@ -2,13 +2,20 @@ name: Sync News Hub (台美政治財金即時新聞匯集)
 
 on:
   schedule:
-    # 方案 A：台股盤中（台灣 08:00-14:55）＆美股夜盤（台灣 20:00-05:55），週一至五每 10 分鐘更新（102 次/日）
-    - cron: "*/10 0-6,12-21 * * 1-5"
-    # 平日離峰（台灣 06:00-07:30、15:00-19:30），每 30 分鐘更新（14 次/日）
-    - cron: "*/30 7-11,22-23 * * 1-5"
-    # 週末（週六日全天），每 60 分鐘更新（24 次/日）
-    - cron: "0 * * * 0,6"
+    # 輕量備援排程：避開整點尖峰每小時 :17 執行一次；主排程由 Cloudflare Worker (tw-jin10-cron-dispatcher) 精準觸發，
+    # 避免與 Worker 重複空轉（原本月多跑 2,744 次）
+    - cron: "17 * * * *"
   workflow_dispatch:
+    inputs:
+      tier:
+        description: "來源分層模式（auto=依時段分層 / all=全量 / tier0=僅高頻源）"
+        required: false
+        default: "auto"
+        type: choice
+        options:
+          - auto
+          - all
+          - tier0
 
 permissions:
   contents: read
@@ -21,28 +28,39 @@ jobs:
   sync-news:
     name: Fetch TW-US Politics & Finance Sources & Filter for TW Supply Chain
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 5
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up Python 3.11 with pip cache
+      - name: Set up Python 3.11 with lightweight pip cache
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
           cache: "pip"
-          cache-dependency-path: "scripts/requirements.txt"
+          cache-dependency-path: "scripts/requirements-news.txt"
 
-      - name: Install Python dependencies
-        run: pip install -r scripts/requirements.txt
+      - name: Install lightweight news dependencies
+        run: pip install -r scripts/requirements-news.txt
+
+      - name: Restore RSS HTTP 304 ETag cache
+        uses: actions/cache@v4
+        with:
+          path: .cache/rss_http_cache.json
+          key: rss-http-cache-${{ github.run_id }}
+          restore-keys: |
+            rss-http-cache-
 
       - name: Sync filtered news to Supabase
         env:
           NEXT_PUBLIC_SUPABASE_URL: ${{ secrets.NEXT_PUBLIC_SUPABASE_URL }}
           SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-        run: python scripts/fetch_news.py
+          REVALIDATE_SECRET: ${{ secrets.REVALIDATE_SECRET }}
+        run: |
+          TIER="${{ inputs.tier || 'auto' }}"
+          python scripts/fetch_news.py --tier "$TIER"
 
       - name: Dead-Man's Switch (TW Trading Hours 09:00-13:30)
         if: always()

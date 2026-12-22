@@ -1,5 +1,19 @@
+"use client";
+
+import { useEffect, useState } from "react";
 import { formatTickerPrice } from "@/lib/formatters";
+import { getBrowserSupabaseClient } from "@/lib/supabase-browser";
 import type { MarketTicker } from "@/types/database";
+
+const TICKER_DISPLAY_ORDER = ["^TWII", "TSM", "^SOX", "NVDA", "TWD=X", "^VIX"];
+
+function sortTickers(list: MarketTicker[]): MarketTicker[] {
+  return [...list].sort((a, b) => {
+    const idxA = TICKER_DISPLAY_ORDER.indexOf(a.symbol);
+    const idxB = TICKER_DISPLAY_ORDER.indexOf(b.symbol);
+    return (idxA === -1 ? 999 : idxA) - (idxB === -1 ? 999 : idxB);
+  });
+}
 
 interface TopTickerBarProps {
   tickers: MarketTicker[];
@@ -8,8 +22,50 @@ interface TopTickerBarProps {
 /**
  * 置頂台美連動關鍵指標列
  * 嚴格採用台股慣用色彩：紅漲 (#DC2626) / 綠跌 (#16A34A)
+ * 透過 Supabase Realtime 直接更新單筆指標，避免觸發全頁 router.refresh()
  */
-export function TopTickerBar({ tickers }: TopTickerBarProps) {
+export function TopTickerBar({ tickers: initialTickers }: TopTickerBarProps) {
+  const [tickers, setTickers] = useState<MarketTicker[]>(initialTickers);
+
+  useEffect(() => {
+    setTickers(initialTickers);
+  }, [initialTickers]);
+
+  useEffect(() => {
+    const client = getBrowserSupabaseClient();
+    if (!client) return;
+
+    const channel = client
+      .channel("tw-jin10-tickers-live")
+      .on(
+        "postgres_changes",
+        { event: "*", schema: "public", table: "market_tickers" },
+        (payload) => {
+          const row = payload.new as Partial<MarketTicker> | undefined;
+          if (!row || !row.symbol) return;
+          const updated: MarketTicker = {
+            symbol: String(row.symbol),
+            name: String(row.name ?? row.symbol),
+            price: Number(row.price ?? 0),
+            change_pct: Number(row.change_pct ?? 0),
+            updated_at: String(row.updated_at ?? new Date().toISOString()),
+          };
+          setTickers((prev) => {
+            const exists = prev.some((t) => t.symbol === updated.symbol);
+            const next = exists
+              ? prev.map((t) => (t.symbol === updated.symbol ? updated : t))
+              : [...prev, updated];
+            return sortTickers(next);
+          });
+        }
+      )
+      .subscribe();
+
+    return () => {
+      client.removeChannel(channel);
+    };
+  }, []);
+
   if (tickers.length === 0) {
     return (
       <div
