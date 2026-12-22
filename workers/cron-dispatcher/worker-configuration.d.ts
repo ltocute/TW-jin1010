@@ -5,6 +5,8 @@ interface __BaseEnv_Env {
 	GITHUB_OWNER: "ltocute";
 	GITHUB_REPO: "TW-jin1010";
 	GITHUB_REF: "main";
+	SITE_URL: "https://tw-jin1010.vercel.app";
+	NEWS_ENGINE_MODE: "dry_run";
 }
 declare namespace Cloudflare {
 	interface GlobalProps {
@@ -17,7 +19,7 @@ type StringifyValues<EnvType extends Record<string, unknown>> = {
 	[Binding in keyof EnvType]: EnvType[Binding] extends string ? EnvType[Binding] : string;
 };
 declare namespace NodeJS {
-	interface ProcessEnv extends StringifyValues<Pick<Cloudflare.Env, "GITHUB_OWNER" | "GITHUB_REPO" | "GITHUB_REF">> {}
+	interface ProcessEnv extends StringifyValues<Pick<Cloudflare.Env, "GITHUB_OWNER" | "GITHUB_REPO" | "GITHUB_REF" | "SITE_URL" | "NEWS_ENGINE_MODE">> {}
 }
 declare module "*.txt" {
 	const value: string;

@@ -1,14 +1,22 @@
 /**
- * 台股戰情 TW-Jin10 — Cloudflare Workers 精準排程觸發器
+ * 台股戰情 TW-Jin10 — Cloudflare Workers 精準排程觸發器 & Phase 2 Edge 即時新聞引擎
  *
- * 目的：繞過 GitHub Actions 免費版 schedule (cron) 15~60 分鐘排隊延遲與丟包問題。
- * 運作方式：由單一 Cloudflare Cron Trigger (每 5 分鐘) 依台灣／美股交易時段精準呼叫
- * GitHub workflow_dispatch API，2~5 秒內即時啟動對應的資料同步管線。
+ * 雙 Cron 職責分離（共使用 Free Tier 2/3 個 Cron Triggers）：
+ * 1. 每 5 分鐘排程：精準呼叫 GitHub workflow_dispatch 觸發重型排程（tickers / calendar / 6H report；
+ *    當 NEWS_ENGINE_MODE != "worker" 時亦維持觸發 sync-news.yml）。
+ * 2. 每 2 分鐘排程：執行 Phase 2 Edge 即時新聞引擎（分片 RSS + MOPS 快速通道 + 雙層去重共鳴預打分 +
+ *    Gemini REST + Supabase REST + Vercel On-Demand Revalidate）。
  *
- * 機密管理：GITHUB_TOKEN 透過 Cloudflare Secret 注入（僅需 Actions: Read and write 權限）。
+ * 灰度切換與秒級回滾開關（vars.NEWS_ENGINE_MODE）：
+ * - "github_actions"：關閉 Edge 新聞引擎，完全沿用 GitHub Actions（一鍵回滾）
+ * - "dry_run"（預設）：Edge 引擎跑 Shadow 模擬並記錄完整 Traces（不寫 DB），同時維持 GitHub Actions 正常寫入
+ * - "worker"：正式由 Edge Worker 接管即時新聞匯集，停止對 sync-news.yml 發送重複觸發
  */
 
-interface WorkerEnv extends Env {
+import { runEdgeNewsCycle, type NewsEngineMode } from "./news/engine";
+import type { EdgeNewsSecrets } from "./news/supabase";
+
+interface WorkerEnv extends Env, Omit<EdgeNewsSecrets, "SITE_URL"> {
   GITHUB_TOKEN?: string;
 }
 
@@ -18,15 +26,21 @@ interface DispatchTarget {
   inputs?: Record<string, string>;
 }
 
+export function resolveNewsEngineMode(raw?: string): NewsEngineMode {
+  const clean = (raw || "").trim().toLowerCase();
+  if (clean === "worker" || clean === "github_actions" || clean === "dry_run") {
+    return clean;
+  }
+  return "dry_run";
+}
+
 /**
  * 依據排程觸發的 UTC 時間，決定此刻應立即觸發哪些 GitHub Workflows
- * - 台美盤中活躍期（週一～五）：
- *   台灣 08:00-14:55 (UTC 00:00-06:55) & 台灣 20:00-05:55 (UTC 12:00-21:55)
- * - 平日離峰（週一～五）：
- *   台灣 06:00-07:55 (UTC 22:00-23:55) & 台灣 15:00-19:55 (UTC 07:00-11:55)
- * - 週末（週六、日）：全天
  */
-function resolveDispatchTargets(scheduledTimeMs: number): DispatchTarget[] {
+export function resolveDispatchTargets(
+  scheduledTimeMs: number,
+  newsEngineMode: NewsEngineMode = "dry_run"
+): DispatchTarget[] {
   const dt = new Date(scheduledTimeMs);
   const utcDay = dt.getUTCDay(); // 0=Sun, 1=Mon ... 5=Fri, 6=Sat
   const utcHour = dt.getUTCHours();
@@ -46,14 +60,16 @@ function resolveDispatchTargets(scheduledTimeMs: number): DispatchTarget[] {
     targets.push({ workflow: "sync-tickers.yml", reason: "offpeak_60m" });
   }
 
-  // 2. 台美政治財金即時新聞匯集 (sync-news.yml，方案 A)：
-  //    盤中每 10 分鐘、平日離峰每 30 分鐘、週末每 60 分鐘
-  if (isPeakMarketHour && utcMinute % 10 === 0) {
-    targets.push({ workflow: "sync-news.yml", reason: "plan_a_peak_10m" });
-  } else if (isWeekday && !isPeakMarketHour && (utcMinute === 0 || utcMinute === 30)) {
-    targets.push({ workflow: "sync-news.yml", reason: "plan_a_offpeak_30m" });
-  } else if (!isWeekday && utcMinute === 0) {
-    targets.push({ workflow: "sync-news.yml", reason: "plan_a_weekend_60m" });
+  // 2. 台美政治財金即時新聞匯集 (sync-news.yml)：
+  //    僅在 NEWS_ENGINE_MODE !== "worker" 時由 GitHub Actions 負責；正式切換 worker 後不再重複觸發
+  if (newsEngineMode !== "worker") {
+    if (isPeakMarketHour && utcMinute % 10 === 0) {
+      targets.push({ workflow: "sync-news.yml", reason: "plan_a_peak_10m" });
+    } else if (isWeekday && !isPeakMarketHour && (utcMinute === 0 || utcMinute === 30)) {
+      targets.push({ workflow: "sync-news.yml", reason: "plan_a_offpeak_30m" });
+    } else if (!isWeekday && utcMinute === 0) {
+      targets.push({ workflow: "sync-news.yml", reason: "plan_a_weekend_60m" });
+    }
   }
 
   // 3. 台美日財經日曆 (sync-calendar.yml)：
@@ -92,7 +108,6 @@ function sanitizeToken(raw?: string): string {
 }
 
 function isValidHeaderToken(token: string): boolean {
-  // 僅允許標準可見 ASCII 字元，避免非 ASCII 或換行導致 HTTP 400
   return token.length >= 20 && /^[\x21-\x7E]+$/.test(token);
 }
 
@@ -115,7 +130,7 @@ async function dispatchWorkflow(
       Authorization: `Bearer ${cleanToken}`,
       Accept: "application/vnd.github+json",
       "X-GitHub-Api-Version": "2022-11-28",
-      "User-Agent": "tw-jin10-cron-dispatcher/1.0",
+      "User-Agent": "tw-jin10-cron-dispatcher/2.0",
       "Content-Type": "application/json",
     },
     body: JSON.stringify(payload),
@@ -131,7 +146,6 @@ async function dispatchWorkflow(
     };
   }
 
-  // 僅讀取前 300 字元錯誤訊息，避免緩衝過大回應
   const errSnippet = (await response.text()).slice(0, 300);
   console.error(
     JSON.stringify({
@@ -157,47 +171,85 @@ const worker: ExportedHandler<WorkerEnv> = {
     const url = new URL(request.url);
     if (url.pathname === "/" || url.pathname === "/health") {
       const cleanToken = sanitizeToken(env.GITHUB_TOKEN);
+      const mode = resolveNewsEngineMode(env.NEWS_ENGINE_MODE);
       return Response.json({
         status: "ok",
         service: "tw-jin10-cron-dispatcher",
         repo: `${env.GITHUB_OWNER}/${env.GITHUB_REPO}`,
         ref: env.GITHUB_REF,
+        newsEngineMode: mode,
         tokenConfigured: Boolean(cleanToken),
         tokenFormatValid: isValidHeaderToken(cleanToken),
         tokenPrefixOk:
           cleanToken.startsWith("github_pat_") || cleanToken.startsWith("ghp_"),
-        schedule: "*/5 * * * * (Plan A: News 10m peak / 30m off-peak / 60m weekend)",
+        edgeSecretsReady: {
+          supabase: Boolean(env.SUPABASE_URL && env.SUPABASE_SERVICE_ROLE_KEY),
+          gemini: Boolean(env.GEMINI_API_KEY),
+          revalidate: Boolean(env.REVALIDATE_SECRET),
+        },
+        crons: ["*/5 * * * *", "*/2 * * * *"],
       });
     }
     return Response.json({ error: "Not Found" }, { status: 404 });
   },
 
   async scheduled(controller, env, ctx): Promise<void> {
+    const mode = resolveNewsEngineMode(env.NEWS_ENGINE_MODE);
+
+    // 1. 2 分鐘高頻 Cron：執行 Phase 2 Edge 新聞分片引擎
+    if (controller.cron === "*/2 * * * *") {
+      if (mode === "github_actions") {
+        console.log(
+          JSON.stringify({
+            level: "info",
+            event: "edge_news_skipped",
+            reason: "mode_is_github_actions",
+          })
+        );
+        return;
+      }
+
+      const edgePromise = (async () => {
+        try {
+          const report = await runEdgeNewsCycle(env, controller.scheduledTime, { mode });
+          console.log(
+            JSON.stringify({
+              level: "info",
+              event: "edge_news_cycle_done",
+              scheduledTime: new Date(controller.scheduledTime).toISOString(),
+              ...report,
+            })
+          );
+        } catch (err) {
+          console.error(
+            JSON.stringify({
+              level: "error",
+              event: "edge_news_cycle_failed",
+              mode,
+              error: err instanceof Error ? `${err.name}: ${err.message}` : String(err),
+            })
+          );
+        }
+      })();
+
+      ctx.waitUntil(edgePromise);
+      return;
+    }
+
+    // 2. 5 分鐘排程 Cron：派發 GitHub Workflows（tickers / calendar / 6H report；非 worker 模式亦含 sync-news）
     const cleanToken = sanitizeToken(env.GITHUB_TOKEN);
-    if (!cleanToken) {
+    if (!cleanToken || !isValidHeaderToken(cleanToken)) {
       console.error(
         JSON.stringify({
           level: "error",
-          event: "missing_github_token",
-          message: "請於 Cloudflare Worker Secrets 設定 GITHUB_TOKEN (Actions: Read and write)",
-        })
-      );
-      return;
-    }
-
-    if (!isValidHeaderToken(cleanToken)) {
-      console.error(
-        JSON.stringify({
-          level: "error",
-          event: "invalid_github_token_format",
+          event: "invalid_or_missing_github_token",
           tokenLength: cleanToken.length,
-          message: "GITHUB_TOKEN 包含非 ASCII 字元或長度異常，請重新貼上 GitHub Fine-grained PAT (github_pat_...)",
         })
       );
       return;
     }
 
-    const targets = resolveDispatchTargets(controller.scheduledTime);
+    const targets = resolveDispatchTargets(controller.scheduledTime, mode);
     if (targets.length === 0) {
       console.log(
         JSON.stringify({
@@ -217,6 +269,7 @@ const worker: ExportedHandler<WorkerEnv> = {
         JSON.stringify({
           level: "info",
           event: "cron_dispatched",
+          newsEngineMode: mode,
           scheduledTime: new Date(controller.scheduledTime).toISOString(),
           results,
         })

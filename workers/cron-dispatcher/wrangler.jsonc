@@ -2,7 +2,7 @@
   "$schema": "https://raw.githubusercontent.com/cloudflare/workers-sdk/main/packages/wrangler/config-schema.json",
   "name": "tw-jin10-cron-dispatcher",
   "main": "src/index.ts",
-  "compatibility_date": "2026-12-18",
+  "compatibility_date": "2026-12-23",
   "observability": {
     "enabled": true,
     "traces": {
@@ -12,9 +12,11 @@
   "vars": {
     "GITHUB_OWNER": "ltocute",
     "GITHUB_REPO": "TW-jin1010",
-    "GITHUB_REF": "main"
+    "GITHUB_REF": "main",
+    "SITE_URL": "https://tw-jin1010.vercel.app",
+    "NEWS_ENGINE_MODE": "dry_run"
   },
   "triggers": {
-    "crons": ["*/5 * * * *"]
+    "crons": ["*/5 * * * *", "*/2 * * * *"]
   }
 }
