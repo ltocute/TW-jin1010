@@ -2,8 +2,9 @@ name: Generate 6H Comprehensive Reports (每 6 小時台美綜合報告)
 
 on:
   schedule:
-    # 每 6 小時根據最新資料庫自動生成一篇綜合報告（台灣時間 02:00、08:00、14:00、20:00）
-    - cron: "0 */6 * * *"
+    # 備援排程：錯開 Cloudflare Worker 整點觸發（UTC 00/06/12/18:20，台灣 02:20/08:20/14:20/20:20）
+    # 主流程由 generate_daily_report.py 固定時段 slug + 4.5 小時防重複檢查保護，若已生成會直接跳過
+    - cron: "20 */6 * * *"
   workflow_dispatch:
     inputs:
       report_type:
@@ -15,6 +16,11 @@ on:
           - comprehensive
           - pre_market
           - post_market
+      force:
+        description: "強制覆寫同時段已存在的報告（預設 false）"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -49,10 +55,14 @@ jobs:
           SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         run: |
+          FORCE_FLAG=""
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
             REPORT_TYPE="${{ inputs.report_type }}"
+            if [ "${{ inputs.force }}" = "true" ]; then
+              FORCE_FLAG="--force"
+            fi
           else
             REPORT_TYPE="comprehensive"
           fi
-          echo "執行綜合報告生成類型: $REPORT_TYPE"
-          python scripts/generate_daily_report.py --type "$REPORT_TYPE"
+          echo "執行綜合報告生成類型: $REPORT_TYPE $FORCE_FLAG"
+          python scripts/generate_daily_report.py --type "$REPORT_TYPE" $FORCE_FLAG
