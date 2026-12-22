@@ -689,6 +689,19 @@ def _is_transient_server_error(exc: Exception) -> bool:
     return "503" in msg or "UNAVAILABLE" in msg or "OVERLOADED" in msg
 
 
+def _is_timeout_error(exc: Exception) -> bool:
+    if isinstance(exc, TimeoutError):
+        return True
+    err_name = type(exc).__name__.lower()
+    if "timeout" in err_name:
+        return True
+    msg = str(exc).upper()
+    return any(
+        token in msg
+        for token in ("TIMEOUT", "TIMED OUT", "DEADLINE_EXCEEDED", "DEADLINE EXCEEDED", "504")
+    )
+
+
 def call_gemini_with_fallback(
     prompt: str,
     schema: Any,
@@ -698,24 +711,30 @@ def call_gemini_with_fallback(
     temperature: float = 0.2,
     logger: logging.Logger | None = None,
     retry_wait_seconds: int = 20,
+    timeout_seconds: int = 45,
 ) -> Any | None:
     """
-    統一 Gemini 呼叫與 429 降級切換工具：
+    統一 Gemini 呼叫與 429／超時降級切換工具：
     - 依序嘗試 model_chain 中的每個模型
-    - 遇 429 限流時印出觸發限流的模型名稱與完整錯誤類別，先等 20 秒重試 1 次
-    - 若重試仍 429，立即切換至 model_chain 下一個模型；全數耗盡才回傳 None
+    - 遇 429 限流時印出觸發限流的模型名稱與完整錯誤類別，先等 retry_wait_seconds 秒重試 1 次
+    - 遇超時 (Timeout / DEADLINE_EXCEEDED) 時立即切換至備援模型，避免卡死 GitHub Actions
+    - 若全數耗盡則回傳 None 交由呼叫端執行規則式降級備援
     """
     from google.genai import types
 
     log = logger or logging.getLogger("gemini_fallback")
     client = get_gemini_client()
 
-    config = types.GenerateContentConfig(
-        system_instruction=system_instruction,
-        response_mime_type="application/json",
-        response_schema=schema,
-        temperature=temperature,
-    )
+    config_kwargs: dict[str, Any] = {
+        "system_instruction": system_instruction,
+        "response_mime_type": "application/json",
+        "response_schema": schema,
+        "temperature": temperature,
+    }
+    if hasattr(types, "HttpOptions") and timeout_seconds > 0:
+        config_kwargs["http_options"] = types.HttpOptions(timeout=timeout_seconds * 1000)
+
+    config = types.GenerateContentConfig(**config_kwargs)
 
     for model_idx, model_name in enumerate(model_chain):
         for attempt in range(1, 3):
@@ -742,11 +761,27 @@ def call_gemini_with_fallback(
                             retry_wait_seconds,
                             model_name,
                         )
-                        time.sleep(retry_wait_seconds)
+                        if retry_wait_seconds > 0:
+                            time.sleep(retry_wait_seconds)
                         continue
                     if model_idx + 1 < len(model_chain):
                         log.warning(
                             "模型 %s 重試仍觸發 429，立即切換至下一個模型：%s",
+                            model_name,
+                            model_chain[model_idx + 1],
+                        )
+                    break
+
+                if _is_timeout_error(exc):
+                    log.warning(
+                        "[Gemini 超時降級] 模型=%s | 錯誤類別=%s | 訊息=%s",
+                        model_name,
+                        err_type,
+                        str(exc)[:300],
+                    )
+                    if model_idx + 1 < len(model_chain):
+                        log.warning(
+                            "模型 %s 請求超時，立即切換至備援模型：%s",
                             model_name,
                             model_chain[model_idx + 1],
                         )
@@ -762,7 +797,8 @@ def call_gemini_with_fallback(
                     )
                     if attempt == 1:
                         log.warning("等待 8 秒後重試同一模型 %s...", model_name)
-                        time.sleep(8)
+                        if retry_wait_seconds > 0:
+                            time.sleep(min(8, retry_wait_seconds))
                         continue
                     if model_idx + 1 < len(model_chain):
                         log.warning(

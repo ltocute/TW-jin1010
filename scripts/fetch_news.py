@@ -25,11 +25,13 @@ import json
 import re
 import sys
 import time
+import unicodedata
 from collections import OrderedDict
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Literal, Optional
+from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 try:
     import feedparser
@@ -82,6 +84,108 @@ MOPS_BLACKLIST_KEYWORDS: tuple[str, ...] = (
     "代理發言人",
     "股東會紀念品",
     "變更股務代理",
+)
+
+# 追蹤參數黑名單（網址正規化去重用）
+TRACKING_QUERY_PARAMS: frozenset[str] = frozenset(
+    {"fbclid", "gclid", "dclid", "ref", "from", "source", "ocid", "mc_cid", "mc_eid"}
+)
+
+# 本地規則式關鍵字對照表（Gemini 429 / 超時降級時萃取股票代號與題材標籤）
+LOCAL_STOCK_KEYWORD_MAP: tuple[tuple[str, str], ...] = (
+    ("台積電", "2330"),
+    ("tsmc", "2330"),
+    ("鴻海", "2317"),
+    ("聯發科", "2454"),
+    ("廣達", "2382"),
+    ("台達電", "2308"),
+    ("緯創", "3231"),
+    ("緯穎", "6669"),
+    ("大立光", "3008"),
+    ("聯電", "2303"),
+    ("日月光", "3711"),
+    ("長榮", "2603"),
+    ("陽明", "2609"),
+    ("萬海", "2615"),
+    ("富邦金", "2881"),
+    ("國泰金", "2882"),
+    ("中信金", "2891"),
+    ("兆豐金", "2886"),
+    ("中華電", "2412"),
+    ("奇鋐", "3017"),
+    ("華碩", "2357"),
+    ("技嘉", "2376"),
+    ("瑞昱", "2379"),
+    ("智邦", "2345"),
+    ("聯詠", "3034"),
+    ("欣興", "3037"),
+    ("世芯", "3661"),
+    ("南亞科", "2408"),
+    ("群聯", "8299"),
+    ("世界先進", "5347"),
+    ("環球晶", "6488"),
+    ("輝達", "NVDA"),
+    ("nvidia", "NVDA"),
+    ("美光", "MU"),
+    ("micron", "MU"),
+    ("超微", "AMD"),
+    ("博通", "AVGO"),
+    ("蘋果", "AAPL"),
+    ("apple", "AAPL"),
+    ("艾司摩爾", "ASML"),
+    ("asml", "ASML"),
+    ("英特爾", "INTC"),
+    ("高通", "QCOM"),
+    ("微軟", "MSFT"),
+)
+
+LOCAL_THEME_KEYWORD_MAP: tuple[tuple[str, str], ...] = (
+    ("cowos", "先進封裝"),
+    ("先進封裝", "先進封裝"),
+    ("半導體", "半導體"),
+    ("晶圓", "半導體"),
+    ("晶片", "半導體"),
+    ("ai伺服器", "AI伺服器"),
+    ("gb200", "AI伺服器"),
+    ("伺服器", "AI伺服器"),
+    ("液冷", "散熱"),
+    ("散熱", "散熱"),
+    ("hbm", "記憶體"),
+    ("dram", "記憶體"),
+    ("nand", "記憶體"),
+    ("記憶體", "記憶體"),
+    ("關稅", "關稅貿易"),
+    ("出口管制", "出口管制"),
+    ("制裁", "關稅貿易"),
+    ("聯準會", "Fed利率"),
+    ("fomc", "Fed利率"),
+    ("降息", "Fed利率"),
+    ("升息", "Fed利率"),
+    ("央行", "央行政策"),
+    ("cpi", "通膨數據"),
+    ("pce", "通膨數據"),
+    ("非農", "美國就業"),
+    ("匯率", "匯率美債"),
+    ("新台幣", "匯率美債"),
+    ("殖利率", "匯率美債"),
+    ("航運", "航運"),
+    ("運價", "航運"),
+    ("scfi", "航運"),
+    ("重電", "重電能源"),
+    ("電力", "重電能源"),
+    ("電價", "重電能源"),
+    ("軍工", "軍工"),
+    ("處置", "處置股"),
+    ("重訊", "重訊"),
+    ("外資", "外資動向"),
+    ("法說", "法說會"),
+)
+
+SENTIMENT_POSITIVE_TERMS: tuple[str, ...] = (
+    "上調", "優於預期", "新高", "成長", "擴產", "放量", "勁揚", "大漲", "受惠", "年增", "季增", "追加訂單",
+)
+SENTIMENT_NEGATIVE_TERMS: tuple[str, ...] = (
+    "下修", "低於預期", "下滑", "承壓", "警示", "衰退", "大跌", "重挫", "制裁", "關稅提高", "年減", "虧損", "處置",
 )
 
 # 第二段保留：高波動／重大營運關鍵字
@@ -152,6 +256,24 @@ def _build_news_schemas():
         sentiment: Literal["bullish", "bearish", "neutral"] = Field(
             description="對台股相關族群或大盤之客觀方向：bullish / bearish / neutral"
         )
+        sentiment_score: float = Field(
+            default=0.0,
+            ge=-1.0,
+            le=1.0,
+            description="數值型情緒分數（-1.0 極偏空 ~ 0.0 中立 ~ +1.0 極偏多）",
+        )
+        one_line_summary: str = Field(
+            default="",
+            description="40字內繁體中文一句話核心摘要（客觀陳述事實與產業連動）",
+        )
+        stock_codes: list[str] = Field(
+            default_factory=list,
+            description="相關股票代號陣列（台股4碼如 '2330' 或美股代號如 'NVDA'）",
+        )
+        theme_tags: list[str] = Field(
+            default_factory=list,
+            description="題材或政策標籤陣列，例如 ['先進封裝', 'AI伺服器', '關稅貿易']",
+        )
         tags: list[str] = Field(
             default_factory=list,
             description="2~5個標準化台股4碼代號或關鍵字陣列，例如 ['2330', '費半', 'AI伺服器']",
@@ -177,8 +299,49 @@ def _build_news_schemas():
     return BatchNewsResponse
 
 
+def normalize_url(source_url: str) -> str:
+    """網址正規化：小寫 scheme/host、移除追蹤參數與 fragment、去除尾端斜線"""
+    raw = (source_url or "").strip()
+    if not raw:
+        return ""
+    try:
+        parsed = urlparse(raw)
+        if not parsed.scheme or not parsed.netloc:
+            return raw.lower().rstrip("/")
+        clean_params = [
+            (k, v)
+            for k, v in parse_qsl(parsed.query, keep_blank_values=False)
+            if not k.lower().startswith("utm_") and k.lower() not in TRACKING_QUERY_PARAMS
+        ]
+        clean_params.sort()
+        path = parsed.path.rstrip("/") or "/"
+        return urlunparse(
+            (
+                parsed.scheme.lower(),
+                parsed.netloc.lower(),
+                path,
+                "",
+                urlencode(clean_params),
+                "",
+            )
+        )
+    except Exception:
+        return raw.lower().rstrip("/")
+
+
+def normalize_title(title: str) -> str:
+    """標題正規化：全形轉半形、移除來源括號前綴與標點符號、壓縮空白並轉小寫"""
+    text = unicodedata.normalize("NFKC", title or "")
+    text = re.sub(r"【[^】]*】|\[[^\]]*\]", " ", text)
+    # 去除新聞末尾常見媒體後綴，如 " - 經濟日報" 或 " | 鉅亨網"
+    text = re.sub(r"\s*[-|｜–—]\s*[^-|｜–—]{1,14}$", "", text)
+    text = re.sub(r"[\s\W_]+", " ", text.lower(), flags=re.UNICODE)
+    return text.strip()
+
+
 def make_hash_id(source_url: str, title: str) -> str:
-    raw = f"{source_url.strip()}{title.strip()}"
+    """第一層去重 Hash：對正規化網址與正規化標題計算 SHA-256"""
+    raw = f"{normalize_url(source_url)}|{normalize_title(title)}"
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
@@ -207,29 +370,93 @@ def _is_within_freshness_window(published_iso: str, max_age_hours: int = MAX_NEW
 
 def _title_feature_tokens(title: str) -> set[str]:
     """萃取標題特徵：中文 2-gram + 英文/數字關鍵詞（用於跨來源高精準相似度去重）"""
-    normalized = re.sub(r"【[^】]*】|\([^)]*\)", " ", title)
+    normalized = normalize_title(title)
     cjk_chars = re.findall(r"[\u4e00-\u9fff]", normalized)
     tokens: set[str] = set()
     for i in range(len(cjk_chars) - 1):
         tokens.add(cjk_chars[i] + cjk_chars[i + 1])
-    for word in re.findall(r"[a-z0-9]{2,}", normalized.lower()):
+    for word in re.findall(r"[a-z0-9]{2,}", normalized):
         if word not in ("tw", "us", "the", "and", "for", "with", "from"):
             tokens.add(word)
     return tokens
 
 
-def is_similar_title(title_a: str, title_b: str, threshold: float = 0.40) -> bool:
-    """判斷兩則標題是否為同一事件（以 Overlap Coefficient 與 Jaccard 綜合判定）"""
+def compute_simhash(tokens: set[str]) -> int:
+    """計算 64-bit SimHash 指紋（使用 blake2b 確保跨執行結果一致）"""
+    if not tokens:
+        return 0
+    weights = [0] * 64
+    for tok in tokens:
+        digest = hashlib.blake2b(tok.encode("utf-8"), digest_size=8).digest()
+        val = int.from_bytes(digest, "big")
+        for bit in range(64):
+            if val & (1 << bit):
+                weights[bit] += 1
+            else:
+                weights[bit] -= 1
+    fingerprint = 0
+    for bit, w in enumerate(weights):
+        if w > 0:
+            fingerprint |= 1 << bit
+    return fingerprint
+
+
+def hamming_distance(hash_a: int, hash_b: int) -> int:
+    return (hash_a ^ hash_b).bit_count()
+
+
+def title_similarity_metrics(
+    title_a: str,
+    title_b: str,
+    *,
+    overlap_threshold: float = 0.45,
+    jaccard_threshold: float = 0.30,
+    simhash_max_hamming: int = 8,
+) -> dict[str, Any]:
+    """第二層去重：綜合計算 Jaccard、Overlap Coefficient 與 64-bit SimHash 漢明距離"""
     a = _title_feature_tokens(title_a)
     b = _title_feature_tokens(title_b)
     if len(a) < 2 or len(b) < 2:
-        return False
+        return {
+            "is_duplicate": False,
+            "jaccard": 0.0,
+            "overlap": 0.0,
+            "hamming": 64,
+            "reason": "too_short",
+        }
     inter = len(a & b)
-    if inter < 3:
-        return False
-    overlap_coef = inter / min(len(a), len(b))
-    jaccard = inter / len(a | b)
-    return overlap_coef >= threshold or jaccard >= 0.30
+    union = len(a | b)
+    jaccard = inter / union if union else 0.0
+    overlap = inter / min(len(a), len(b))
+    sh_a = compute_simhash(a)
+    sh_b = compute_simhash(b)
+    ham = hamming_distance(sh_a, sh_b)
+
+    reason = "distinct"
+    is_dup = False
+    if inter >= 3 and jaccard >= jaccard_threshold:
+        is_dup, reason = True, "jaccard"
+    elif inter >= 3 and overlap >= overlap_threshold:
+        is_dup, reason = True, "overlap"
+    elif len(a) >= 5 and len(b) >= 5 and inter >= 2 and ham <= simhash_max_hamming:
+        is_dup, reason = True, "simhash"
+
+    return {
+        "is_duplicate": is_dup,
+        "jaccard": round(jaccard, 4),
+        "overlap": round(overlap, 4),
+        "hamming": ham,
+        "reason": reason,
+    }
+
+
+def is_similar_title(title_a: str, title_b: str, threshold: float = 0.45) -> bool:
+    """判斷兩則標題是否為同一事件（Jaccard + Overlap + SimHash 綜合判定）"""
+    return bool(
+        title_similarity_metrics(title_a, title_b, overlap_threshold=threshold)[
+            "is_duplicate"
+        ]
+    )
 
 
 def parse_rss_published(entry: dict) -> str:
@@ -460,22 +687,48 @@ def select_balanced_candidates(
     existing_hashes: set[str],
     existing_titles: list[str] | None = None,
     limit: int = MAX_CANDIDATES_FOR_AI,
+    dedup_stats: dict[str, int] | None = None,
 ) -> list[RawNewsItem]:
     """
-    依 hash_id + 標題相似度去重後，按來源分桶並以「輪流取樣 (Round-Robin)」選出最多 limit 則，
-    確保政府政策、財訊、台灣主流財經媒體、官方重訊／處置股與國際半導體新聞都能均衡曝光。
+    雙層去重（寫入與呼叫 AI 之前執行）：
+    - 第一層：正規化網址 + 正規化標題 Hash 比對（DB 已存在或批次重複直接跳過）
+    - 第二層：Jaccard / Overlap / SimHash 與近期已抓取標題比對，過濾高重複轉載新聞
+    再依來源分桶以「輪流取樣 (Round-Robin)」選出最多 limit 則候選。
     """
     known_titles = list(existing_titles or [])
     unique_items: list[RawNewsItem] = []
     seen_hashes: set[str] = set()
+    layer1_dupes = 0
+    layer2_dupes = 0
     for item in candidates:
         if item.hash_id in existing_hashes or item.hash_id in seen_hashes:
+            layer1_dupes += 1
             continue
-        if any(is_similar_title(item.title, kt) for kt in known_titles):
+        matched_metric = None
+        for kt in known_titles:
+            metric = title_similarity_metrics(item.title, kt)
+            if metric["is_duplicate"]:
+                matched_metric = metric
+                break
+        if matched_metric is not None:
+            layer2_dupes += 1
+            logger.debug(
+                "[第二層去重:%s] jaccard=%.2f overlap=%.2f hamming=%d | %s",
+                matched_metric["reason"],
+                matched_metric["jaccard"],
+                matched_metric["overlap"],
+                matched_metric["hamming"],
+                item.title[:50],
+            )
             continue
         seen_hashes.add(item.hash_id)
         known_titles.append(item.title)
         unique_items.append(item)
+
+    if dedup_stats is not None:
+        dedup_stats["layer1_hash_dupes"] = layer1_dupes
+        dedup_stats["layer2_sim_dupes"] = layer2_dupes
+        dedup_stats["unique_after_dedup"] = len(unique_items)
 
     # 依來源分桶，每桶內依發佈時間由新到舊排序
     buckets: OrderedDict[str, list[RawNewsItem]] = OrderedDict()
@@ -553,7 +806,12 @@ def build_batch_prompt(
 2. 政治、關稅、央行與政府部會新聞 category 設為 macro，tw_impact 必須明確點出受惠或受影響之台股產業鏈族群（嚴禁個股買賣建議）。
 3. source_name 保留精簡來源名稱（如 財訊、行政院、經濟部、鉅亨網、中央社、證交所、CNBC、Politico、BBC、Fed官方）。
 4. importance 1~5（重大總經／關稅制裁／權值劇烈波動／台積電重大消息才給 4~5）；僅 skip=false 且 importance>=4 產出英文 slug（{today_str}-short-keyword），其餘 null。
-5. tags 2~5 個（含台股 4 碼代號、產業鏈名稱或政策關鍵字）。"""
+5. 必填結構化欄位：
+   - stock_codes：相關股票代號陣列（台股 4 碼如 ['2330'] 或美股代號如 ['NVDA']）。
+   - theme_tags：題材或政策標籤陣列（如 ['先進封裝', 'AI伺服器', '關稅貿易']）。
+   - sentiment_score：-1.0 ~ +1.0 數值分數（利多 +0.3~+1.0、中立 -0.29~+0.29、利空 -1.0~-0.3）。
+   - one_line_summary：40 字內繁體中文一句話核心摘要。
+   - tags：2~5 個合併標籤（含股票代號與題材關鍵字）。"""
 
     payload = {
         "existing_titles": existing_titles[:EXISTING_TITLES_LIMIT],
@@ -612,11 +870,53 @@ def _has_cjk(text: str) -> bool:
     return bool(re.search(r"[\u4e00-\u9fff]", text))
 
 
+def extract_rule_based_metadata(text: str, *, base_stock_code: str | None = None) -> dict[str, Any]:
+    """本地規則式萃取基礎股票代號、題材標籤與客觀情緒分數（Gemini 429／超時降級用）"""
+    raw = text or ""
+    lowered = raw.lower()
+
+    stock_codes: list[str] = []
+    if base_stock_code:
+        stock_codes.append(base_stock_code.strip().upper())
+
+    for code in re.findall(r"(?<!\d)(\d{4})(?!\d)", raw):
+        if code in TW_BLUE_CHIP_CODES and code not in stock_codes:
+            stock_codes.append(code)
+
+    for kw, code in LOCAL_STOCK_KEYWORD_MAP:
+        if kw.lower() in lowered and code not in stock_codes:
+            stock_codes.append(code)
+
+    theme_tags: list[str] = []
+    for kw, tag in LOCAL_THEME_KEYWORD_MAP:
+        if kw.lower() in lowered and tag not in theme_tags:
+            theme_tags.append(tag)
+
+    pos_hits = sum(1 for kw in SENTIMENT_POSITIVE_TERMS if kw in raw)
+    neg_hits = sum(1 for kw in SENTIMENT_NEGATIVE_TERMS if kw in raw)
+    raw_score = (pos_hits - neg_hits) * 0.25
+    sentiment_score = max(-0.8, min(0.8, round(raw_score, 2)))
+    if sentiment_score >= 0.25:
+        sentiment = "bullish"
+    elif sentiment_score <= -0.25:
+        sentiment = "bearish"
+    else:
+        sentiment = "neutral"
+
+    return {
+        "stock_codes": stock_codes[:5],
+        "theme_tags": theme_tags[:4],
+        "sentiment": sentiment,
+        "sentiment_score": sentiment_score,
+    }
+
+
 def build_rule_based_fallback_rows(items: list[RawNewsItem]) -> list[dict[str, Any]]:
     """
-    429 全模型鏈耗盡時之「繁體中文規則降級寫入」備援，確保快訊流不開天窗：
+    429 限流／超時降級備援：
     - 優先保留繁體中文來源（上市櫃重訊、證交所處置股、政府部會與台灣財經媒體）
-    - 嚴格通過合規關鍵字過濾，不捏造 4~5★ 標紅，僅輸出客觀原始摘要
+    - 以本地規則式關鍵字／台股代號對照表萃取基礎標籤與情緒分數
+    - 標記 ai_status = 'pending_ai' 寫入資料庫，待後續輕量補跑函式回填 AI 摘要
     """
     rows: list[dict[str, Any]] = []
     for raw in items:
@@ -626,20 +926,24 @@ def build_rule_based_fallback_rows(items: list[RawNewsItem]) -> list[dict[str, A
 
         clean_summary = strip_html(raw.summary)[:MAX_SUMMARY_CHARS]
         content = clean_summary if len(clean_summary) >= 15 else raw.title
+        extracted = extract_rule_based_metadata(
+            f"{raw.title} {clean_summary}",
+            base_stock_code=raw.stock_code,
+        )
 
         importance = raw.forced_importance
         if importance is None:
             if raw.stock_code and raw.stock_code in TW_BLUE_CHIP_CODES:
                 importance = 3
+            elif any(code in TW_BLUE_CHIP_CODES for code in extracted["stock_codes"]):
+                importance = 3
             else:
                 importance = 2
 
         tags: list[str] = []
-        if raw.stock_code:
-            tags.append(raw.stock_code)
-        for ft in raw.forced_tags:
-            if ft and ft not in tags:
-                tags.append(ft)
+        for t in (*extracted["stock_codes"], *raw.forced_tags, *extracted["theme_tags"]):
+            if t and t not in tags:
+                tags.append(t)
         if not tags:
             tags.append(raw.source_name)
 
@@ -653,17 +957,305 @@ def build_rule_based_fallback_rows(items: list[RawNewsItem]) -> list[dict[str, A
                 "published_at": raw.published_at,
                 "title": enforce_compliance_text(raw.title[:60]),
                 "content": enforce_compliance_text(content),
-                "tw_impact": "本則為高峰限流期間之即時客觀快訊摘要，提供相關台股族群與市場動態參考。",
+                "tw_impact": "本則為 AI 限流／超時降級期間之規則式摘要（待補跑 AI 解讀），僅供市場動態參考。",
                 "importance": importance,
-                "sentiment": "neutral",
+                "sentiment": extracted["sentiment"],
+                "sentiment_score": extracted["sentiment_score"],
                 "tags": tags[:6],
                 "category": final_category,
                 "source_name": raw.source_name,
                 "source_url": raw.source_url,
                 "slug": None,
+                "ai_status": "pending_ai",
             }
         )
     return rows
+
+
+def _strip_optional_columns(rows: list[dict[str, Any]], cols: tuple[str, ...]) -> list[dict[str, Any]]:
+    return [{k: v for k, v in r.items() if k not in cols} for r in rows]
+
+
+def _is_missing_column_error(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    return "pgrst204" in msg or "does not exist" in msg or "could not find the" in msg
+
+
+def _safe_upsert_flash_news(supabase, rows: list[dict[str, Any]], *, ignore_duplicates: bool = True) -> int:
+    """安全寫入 flash_news；若遠端尚未執行 add_ai_status.sql，自動移除選用欄位重試避免中斷"""
+    if not rows:
+        return 0
+    try:
+        supabase.table("flash_news").upsert(
+            rows,
+            on_conflict="hash_id",
+            ignore_duplicates=ignore_duplicates,
+        ).execute()
+        return len(rows)
+    except Exception as exc:
+        if _is_missing_column_error(exc):
+            logger.warning(
+                "偵測到遠端 flash_news 尚未套用 add_ai_status.sql（缺少 ai_status / sentiment_score），自動降級移除選用欄位重試。"
+            )
+            compat_rows = _strip_optional_columns(rows, ("ai_status", "sentiment_score"))
+            supabase.table("flash_news").upsert(
+                compat_rows,
+                on_conflict="hash_id",
+                ignore_duplicates=ignore_duplicates,
+            ).execute()
+            return len(compat_rows)
+        raise
+
+
+def _merge_structured_tags(
+    rw: Any,
+    raw: RawNewsItem,
+) -> list[str]:
+    merged: list[str] = []
+    candidates = [
+        raw.stock_code or "",
+        *list(getattr(rw, "stock_codes", None) or []),
+        *list(raw.forced_tags),
+        *list(getattr(rw, "theme_tags", None) or []),
+        *list(getattr(rw, "tags", None) or []),
+    ]
+    for item in candidates:
+        clean = str(item).strip()
+        if clean and clean not in merged:
+            merged.append(clean)
+    return merged[:8]
+
+
+def backfill_pending_ai(supabase, limit: int = 8) -> int:
+    """輕量補跑 ai_status='pending_ai' 之歷史快訊（單次最多 1 次 Gemini Batch 呼叫）"""
+    try:
+        res = (
+            supabase.table("flash_news")
+            .select("id, hash_id, published_at, title, content, source_name, source_url, category, tags")
+            .eq("ai_status", "pending_ai")
+            .order("published_at", desc=False)
+            .limit(limit)
+            .execute()
+        )
+    except Exception as exc:
+        if _is_missing_column_error(exc):
+            logger.info("flash_news 尚未建立 ai_status 欄位，略過 pending_ai 補跑。")
+            return 0
+        logger.warning("查詢 pending_ai 失敗（略過不中斷）: %s", exc)
+        return 0
+
+    pending_rows = res.data or []
+    if not pending_rows:
+        logger.info("目前無 pending_ai 待補跑快訊。")
+        return 0
+
+    raw_items: list[RawNewsItem] = []
+    for row in pending_rows:
+        raw_items.append(
+            RawNewsItem(
+                hash_id=str(row.get("hash_id", "")),
+                title=str(row.get("title", "")),
+                summary=str(row.get("content", ""))[:MAX_SUMMARY_CHARS],
+                source_name=str(row.get("source_name") or "市場整理"),
+                source_url=str(row.get("source_url") or ""),
+                published_at=str(row.get("published_at") or now_tw().isoformat(timespec="seconds")),
+                hint_category=str(row.get("category") or "tw_stock"),
+                layer="補跑佇列",
+            )
+        )
+
+    logger.info("啟動 pending_ai 輕量補跑：待處理 %d 則（1 次 Batch 呼叫）...", len(raw_items))
+    rewritten = rewrite_batch_with_gemini(raw_items, existing_titles=[])
+    if not rewritten:
+        logger.warning("pending_ai 補跑仍遇 429／超時，保留 pending_ai 狀態待下次重試。")
+        return 0
+
+    updated = 0
+    for rw in rewritten:
+        if rw.index < 0 or rw.index >= len(pending_rows):
+            continue
+        target_row = pending_rows[rw.index]
+        raw = raw_items[rw.index]
+        summary_text = (rw.one_line_summary or rw.content or raw.summary).strip()
+        payload = {
+            "title": enforce_compliance_text((rw.title or raw.title).strip()),
+            "content": enforce_compliance_text(summary_text),
+            "tw_impact": enforce_compliance_text(rw.tw_impact.strip()),
+            "importance": max(1, min(5, int(rw.importance))),
+            "sentiment": rw.sentiment,
+            "sentiment_score": round(max(-1.0, min(1.0, float(rw.sentiment_score))), 2),
+            "tags": _merge_structured_tags(rw, raw),
+            "ai_status": "completed",
+        }
+        try:
+            supabase.table("flash_news").update(payload).eq("id", target_row["id"]).execute()
+            updated += 1
+        except Exception as exc:
+            logger.warning("補跑單筆更新失敗 (id=%s): %s", target_row.get("id"), exc)
+
+    logger.info("pending_ai 補跑完成：已回填 %d/%d 則。", updated, len(pending_rows))
+    return updated
+
+
+def run_local_self_checks() -> bool:
+    """本地離線驗證：雙層去重、Batch JSON 結構化解析、429/超時模擬降級"""
+    print("\n=== [SELF-CHECK] 雙層去重 / Batch JSON 解析 / 429 模擬降級驗證 ===")
+
+    # 1. 第一層去重：正規化網址與標題 Hash
+    h1 = make_hash_id(
+        "https://News.Example.com/article/123/?utm_source=rss&fbclid=abc#top",
+        "【快訊】台積電 (2330.TW) 擴充 CoWoS 產能 - 經濟日報",
+    )
+    h2 = make_hash_id(
+        "https://news.example.com/article/123",
+        "台積電 (2330.TW) 擴充 CoWoS 產能",
+    )
+    assert h1 == h2, f"Layer 1 Hash 正規化失敗: {h1} != {h2}"
+    print("  [PASS] 第一層去重：正規化 URL (utm/fbclid/slash) + 標題 Hash 完全一致")
+
+    # 2. 第二層去重：Jaccard + SimHash 相似標題攔截
+    t_orig = "輝達 GB200 伺服器出貨放量，鴻海與廣達營收動能受市場關注"
+    t_dup = "輝達 GB200 伺服器出貨放量 鴻海廣達營收動能成為市場關注焦點"
+    t_diff = "台灣央行今日下午舉行理監事會議，市場關注房市信用管制評估"
+    m_dup = title_similarity_metrics(t_orig, t_dup)
+    m_diff = title_similarity_metrics(t_orig, t_diff)
+    assert m_dup["is_duplicate"], f"Layer 2 應攔截相似標題: {m_dup}"
+    assert not m_diff["is_duplicate"], f"Layer 2 不應誤殺無關新聞: {m_diff}"
+    print(
+        f"  [PASS] 第二層去重：相似新聞命中 ({m_dup['reason']} jaccard={m_dup['jaccard']}, hamming={m_dup['hamming']}) / 無關新聞放行"
+    )
+
+    # 3. 雙層去重整合測試 (select_balanced_candidates)
+    sample_raw = [
+        RawNewsItem(
+            hash_id=h1,
+            title=t_orig,
+            summary="北美雲端大廠持續增加 AI 伺服器資本支出，帶動鴻海 (2317.TW) 與廣達 (2382.TW) 出貨動能。",
+            source_name="鉅亨網",
+            source_url="https://news.example.com/a1",
+            published_at=now_tw().isoformat(timespec="seconds"),
+            hint_category="industry",
+            layer="台灣財經媒體",
+        ),
+        RawNewsItem(
+            hash_id=h2,
+            title=t_orig,
+            summary="重複 Hash 測試",
+            source_name="Yahoo台股",
+            source_url="https://news.example.com/a1?utm_source=fb",
+            published_at=now_tw().isoformat(timespec="seconds"),
+            hint_category="industry",
+            layer="台灣財經媒體",
+        ),
+        RawNewsItem(
+            hash_id=make_hash_id("https://news.example.com/a2", t_dup),
+            title=t_dup,
+            summary="重複標題相似度測試",
+            source_name="中央社",
+            source_url="https://news.example.com/a2",
+            published_at=now_tw().isoformat(timespec="seconds"),
+            hint_category="industry",
+            layer="台灣財經媒體",
+        ),
+        RawNewsItem(
+            hash_id=make_hash_id("https://news.example.com/a3", t_diff),
+            title=t_diff,
+            summary="央行政策與金融營建觀察",
+            source_name="經濟日報",
+            source_url="https://news.example.com/a3",
+            published_at=now_tw().isoformat(timespec="seconds"),
+            hint_category="macro",
+            layer="政府政策",
+        ),
+    ]
+    d_stats: dict[str, int] = {}
+    selected = select_balanced_candidates(
+        sample_raw, existing_hashes=set(), limit=10, dedup_stats=d_stats
+    )
+    assert len(selected) == 2, f"應保留 2 則不重複新聞，實際 {len(selected)}"
+    assert d_stats["layer1_hash_dupes"] == 1 and d_stats["layer2_sim_dupes"] == 1
+    print(f"  [PASS] 候選池整合去重：4 -> {len(selected)} 則 (L1={d_stats['layer1_hash_dupes']}, L2={d_stats['layer2_sim_dupes']})")
+
+    # 4. Batch Gemini 結構化 JSON 解析驗證
+    BatchNewsResponse = _build_news_schemas()
+    sample_json = json.dumps(
+        {
+            "items": [
+                {
+                    "index": 0,
+                    "skip": False,
+                    "title": "輝達 GB200 放量帶動台廠 AI 伺服器鏈關注",
+                    "content": "北美雲端大廠持續推動 GB200 機櫃部署，伺服器代工與散熱族群維持高度關注。",
+                    "tw_impact": "歷史連動顯示鴻海 (2317.TW) 與廣達 (2382.TW) 出貨節奏高度受 CSP 資本支出牽動。",
+                    "importance": 4,
+                    "sentiment": "bullish",
+                    "sentiment_score": 0.72,
+                    "one_line_summary": "GB200 出貨放量，台系 AI 伺服器供應鏈受市場關注。",
+                    "stock_codes": ["2317", "2382", "NVDA"],
+                    "theme_tags": ["AI伺服器", "先進封裝"],
+                    "tags": ["2317", "2382", "AI伺服器"],
+                    "category": "industry",
+                    "source_name": "鉅亨網",
+                    "slug": "2026-12-22-gb200-tw-ai-servers",
+                }
+            ]
+        },
+        ensure_ascii=False,
+    )
+    parsed = BatchNewsResponse.model_validate_json(sample_json)
+    assert len(parsed.items) == 1
+    item0 = parsed.items[0]
+    assert item0.stock_codes == ["2317", "2382", "NVDA"]
+    assert item0.sentiment_score == 0.72
+    assert "AI伺服器" in item0.theme_tags
+    assert item0.one_line_summary
+    print("  [PASS] Batch 結構化 JSON Schema 解析通過（含 stock_codes / theme_tags / sentiment_score / one_line_summary）")
+
+    # 5. 429 限流與超時模擬降級驗證（含 call_gemini_with_fallback 實測 + 規則式萃取 + pending_ai）
+    from unittest.mock import MagicMock, patch
+    import config as cfg
+
+    mock_client = MagicMock()
+    mock_client.models.generate_content.side_effect = [
+        RuntimeError("429 RESOURCE_EXCEEDED: Quota exceeded"),
+        TimeoutError("request timed out"),
+        RuntimeError("DEADLINE_EXCEEDED"),
+        RuntimeError("429 RESOURCE_EXCEEDED: Quota exceeded"),
+        RuntimeError("429 RESOURCE_EXCEEDED: Quota exceeded"),
+    ]
+    with patch.object(cfg, "get_gemini_client", return_value=mock_client), patch.dict(
+        "os.environ", {"GEMINI_API_KEY": "test-dummy-key"}
+    ):
+        fb_result = cfg.call_gemini_with_fallback(
+            prompt="test",
+            schema=BatchNewsResponse,
+            model_chain=["gemini-3.5-flash-lite", "gemini-3.1-flash-lite"],
+            retry_wait_seconds=0,
+            timeout_seconds=5,
+            logger=logger,
+        )
+    assert fb_result is None, "模擬全模型鏈 429/超時後應回傳 None"
+
+    with patch(__name__ + ".call_gemini_with_fallback", return_value=None):
+        rw_res = rewrite_batch_with_gemini(selected, existing_titles=[])
+    assert rw_res is None, "模擬 429 後應回傳 None 觸發降級"
+
+    fallback_rows = build_rule_based_fallback_rows(selected)
+    assert len(fallback_rows) == 2
+    assert all(r["ai_status"] == "pending_ai" for r in fallback_rows)
+    assert "2317" in fallback_rows[0]["tags"] and "2382" in fallback_rows[0]["tags"]
+    assert "NVDA" in fallback_rows[0]["tags"] or "AI伺服器" in fallback_rows[0]["tags"]
+    assert -1.0 <= fallback_rows[0]["sentiment_score"] <= 1.0
+    print(
+        f"  [PASS] 429/超時模擬降級通過：已寫入 ai_status=pending_ai，規則萃取標籤={fallback_rows[0]['tags']}，情緒分數={fallback_rows[0]['sentiment_score']}"
+    )
+
+    # 6. 確認 config._is_timeout_error 與 _is_rate_limit_error
+    assert cfg._is_rate_limit_error(RuntimeError("429 RESOURCE_EXCEEDED"))
+    assert cfg._is_timeout_error(TimeoutError("request timed out"))
+    assert cfg._is_timeout_error(RuntimeError("DEADLINE_EXCEEDED"))
+    print("  [PASS] 429 與 Timeout 例外偵測函式驗證通過")
+    return True
 
 
 def main() -> int:
@@ -673,9 +1265,28 @@ def main() -> int:
     parser.add_argument(
         "--dry-run",
         action="store_true",
-        help="本機測試各來源抓取筆數、預過濾結果與輪流配額挑選（不呼叫 Gemini、不寫入 Supabase）",
+        help="本機測試雙層去重、Batch JSON 解析、429 模擬降級與輪流配額挑選（不呼叫 Gemini、不寫入 Supabase）",
+    )
+    parser.add_argument(
+        "--offline",
+        action="store_true",
+        help="搭配 --dry-run 使用，略過外部 RSS 請求僅執行離線自我檢查",
+    )
+    parser.add_argument(
+        "--backfill-pending",
+        action="store_true",
+        help="僅執行 pending_ai 待補跑快訊之輕量回填（最多 1 次 Gemini Batch 呼叫）",
     )
     args = parser.parse_args()
+
+    if args.backfill_pending:
+        supabase = get_supabase_client()
+        backfill_pending_ai(supabase, limit=8)
+        return 0
+
+    if args.dry_run and args.offline:
+        run_local_self_checks()
+        return 0
 
     logger.info("開始執行四大情報層即時快訊抓取...")
     rss_items, rss_stats = fetch_rss_layers()
@@ -686,8 +1297,12 @@ def main() -> int:
     all_candidates = mops_items + punish_items + rss_items
 
     if args.dry_run:
+        dedup_stats: dict[str, int] = {}
         balanced = select_balanced_candidates(
-            all_candidates, existing_hashes=set(), limit=MAX_CANDIDATES_FOR_AI
+            all_candidates,
+            existing_hashes=set(),
+            limit=MAX_CANDIDATES_FOR_AI,
+            dedup_stats=dedup_stats,
         )
         mock_existing_titles = [
             f"既有快訊標題範例第{i}則：台股半導體與總經焦點整理"
@@ -702,7 +1317,8 @@ def main() -> int:
             f"\n=== [DRY-RUN] fetch_news.py 方案 A 精選模式統計（單次最多上傳 {MAX_UPLOAD_PER_RUN} 則）==="
         )
         print(
-            f"合計預過濾候選：{len(all_candidates)} 則 -> 送交 AI 評選候選池：{len(balanced)} 則 -> 嚴格精選上傳上限：{MAX_UPLOAD_PER_RUN} 則"
+            f"合計預過濾候選：{len(all_candidates)} 則 -> L1 Hash去重：{dedup_stats.get('layer1_hash_dupes', 0)} 則"
+            f" / L2 相似度去重：{dedup_stats.get('layer2_sim_dupes', 0)} 則 -> 送交 AI 候選池：{len(balanced)} 則"
         )
         print(
             f"【TPM 煞車實測】單次 Batch Prompt 字元數：{total_chars} 字元（預估 ~{est_tokens} Tokens）"
@@ -714,40 +1330,52 @@ def main() -> int:
             print(
                 f"  {idx:02d}. [{item.layer}/{item.source_name}] {item.published_at[11:16]} | {item.title[:65]}"
             )
+        run_local_self_checks()
         return 0
 
     supabase = get_supabase_client()
     existing_hashes, recent_titles = fetch_existing_hashes_and_recent_titles(
         supabase, all_candidates
     )
+    dedup_stats = {}
     unprocessed = select_balanced_candidates(
         all_candidates,
         existing_hashes=existing_hashes,
         existing_titles=recent_titles,
         limit=MAX_CANDIDATES_FOR_AI,
+        dedup_stats=dedup_stats,
+    )
+    logger.info(
+        "雙層去重結果：原始候選=%d｜L1 Hash重複=%d｜L2 相似度重複=%d｜待送 AI=%d",
+        len(all_candidates),
+        dedup_stats.get("layer1_hash_dupes", 0),
+        dedup_stats.get("layer2_sim_dupes", 0),
+        len(unprocessed),
     )
 
     if not unprocessed:
-        logger.info("無未處理的新快訊，結束執行（0 次 Gemini 呼叫）。")
+        logger.info("無未處理的新快訊，順便嘗試輕量補跑 pending_ai 佇列（最多 1 次 Gemini 呼叫）。")
+        backfill_pending_ai(supabase, limit=8)
         return 0
 
     rewritten_items = rewrite_batch_with_gemini(unprocessed, recent_titles)
 
     if rewritten_items is None:
         logger.warning(
-            "Gemini 模型鏈全數限流或失敗，啟動繁體中文規則降級寫入備援（最多 %d 則）...",
+            "Gemini 模型鏈全數限流或超時，啟動本地規則式降級寫入備援（標記 ai_status=pending_ai，最多 %d 則）...",
             MAX_UPLOAD_PER_RUN,
         )
         fallback_rows = build_rule_based_fallback_rows(unprocessed)[:MAX_UPLOAD_PER_RUN]
         if not fallback_rows:
             logger.warning("降級備援無可寫入之繁體中文條目，結束本次執行。")
             return 0
-        supabase.table("flash_news").upsert(
-            fallback_rows,
-            on_conflict="hash_id",
-            ignore_duplicates=True,
-        ).execute()
-        logger.info("已透過繁體中文規則降級寫入 %d 則快訊至 flash_news。", len(fallback_rows))
+        written_fb = _safe_upsert_flash_news(
+            supabase, fallback_rows, ignore_duplicates=True
+        )
+        logger.info(
+            "已透過規則降級寫入 %d 則快訊至 flash_news（ai_status=pending_ai）。",
+            written_fb,
+        )
         warm_vercel_cache(logger, paths=("/",))
         return 0
 
@@ -793,34 +1421,31 @@ def main() -> int:
             used_slugs.add(candidate_slug)
             slug_value = candidate_slug
 
-        clean_tags = [str(t).strip() for t in rw.tags if str(t).strip()]
-        for ft in raw.forced_tags:
-            if ft and ft not in clean_tags:
-                clean_tags.insert(0, ft)
-        if raw.stock_code and raw.stock_code not in clean_tags:
-            clean_tags.insert(0, raw.stock_code)
-        clean_tags = clean_tags[:6]
+        clean_tags = _merge_structured_tags(rw, raw)
 
         final_category = "mops" if raw.hint_category == "mops" else rw.category
         if raw.layer == "政府政策":
             final_category = "macro"
 
         final_source = (rw.source_name or raw.source_name).strip() or raw.source_name
+        summary_body = (rw.content.strip() or rw.one_line_summary.strip() or raw.summary).strip()
 
         rows_to_insert.append(
             {
                 "hash_id": raw.hash_id,
                 "published_at": raw.published_at,
                 "title": enforce_compliance_text(rw.title.strip()),
-                "content": enforce_compliance_text(rw.content.strip()),
+                "content": enforce_compliance_text(summary_body),
                 "tw_impact": enforce_compliance_text(rw.tw_impact.strip()),
                 "importance": importance,
                 "sentiment": rw.sentiment,
+                "sentiment_score": round(max(-1.0, min(1.0, float(rw.sentiment_score))), 2),
                 "tags": clean_tags,
                 "category": final_category,
                 "source_name": final_source,
                 "source_url": raw.source_url,
                 "slug": slug_value,
+                "ai_status": "completed",
             }
         )
 
@@ -836,22 +1461,15 @@ def main() -> int:
     rows_to_insert = rows_to_insert[:MAX_UPLOAD_PER_RUN]
 
     try:
-        supabase.table("flash_news").upsert(
-            rows_to_insert,
-            on_conflict="hash_id",
-            ignore_duplicates=True,
-        ).execute()
-        written_count = len(rows_to_insert)
+        written_count = _safe_upsert_flash_news(
+            supabase, rows_to_insert, ignore_duplicates=True
+        )
     except Exception as exc:
         logger.warning("整批寫入 flash_news 發生異常，改採逐筆寫入隔離異常列: %s", exc)
         written_count = 0
         for row in rows_to_insert:
             try:
-                supabase.table("flash_news").upsert(
-                    row,
-                    on_conflict="hash_id",
-                    ignore_duplicates=True,
-                ).execute()
+                _safe_upsert_flash_news(supabase, [row], ignore_duplicates=True)
                 written_count += 1
             except Exception as row_exc:
                 logger.warning(
