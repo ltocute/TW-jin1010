@@ -14,7 +14,7 @@
     "GITHUB_REPO": "TW-jin1010",
     "GITHUB_REF": "main",
     "SITE_URL": "https://tw-jin1010.vercel.app",
-    "NEWS_ENGINE_MODE": "dry_run"
+    "NEWS_ENGINE_MODE": "worker"
   },
   "triggers": {
     "crons": ["*/5 * * * *", "*/2 * * * *"]
